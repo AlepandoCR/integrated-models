@@ -1,0 +1,16 @@
+animation ear_twitch
+rig krampus
+model -
+duration 90
+last-keyframe 26
+loop true
+priority 0
+blend-in 3
+blend-out 4
+transitions 0
+tracks 1
+  track ears blend=add channels=1
+    channel rotate continuous keyframes=3
+      key t=0 ease=linear value=0.000000,0.000000,0.000000
+      key t=14 ease=ease-out value=-9.000000,0.000000,0.000000
+      key t=26 ease=ease-in-out value=0.000000,0.000000,0.000000

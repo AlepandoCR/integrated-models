@@ -5,8 +5,10 @@ import kr.toxicity.model.api.animation.AnimationModifier;
 import kr.toxicity.model.api.platform.PlatformBillboard;
 import kr.toxicity.model.api.tracker.EntityTracker;
 import kr.toxicity.model.api.tracker.ModelRotation;
+import kr.toxicity.model.api.tracker.ModelRotator;
 import kr.toxicity.model.api.tracker.ModelScaler;
 import kr.toxicity.model.api.tracker.TrackerUpdateAction;
+import kr.toxicity.model.api.util.function.BonePredicate;
 import org.bukkit.entity.Display;
 import org.bukkit.entity.Player;
 import org.jetbrains.annotations.NotNull;
@@ -23,7 +25,7 @@ import java.util.Objects;
  * server: {@code EntityTracker} is one of the two subclasses {@code Tracker} permits, so one is not
  * constructible in a test. Everything with a decision in it therefore lives on the other side of the
  * seam — in {@code ModelImpl}, {@code ModelDecoratorImpl} and {@code ModelAnimatorImpl} — and what is
- * left here is sixteen translations with no branch in them but the one {@link #playAnimation} needs.
+ * left here is twenty-two translations with no branch in them but the one {@link #playAnimation} needs.
  *
  * <h2>Two conventions that differ from the rig pipeline's, on purpose</h2>
  * {@link #setScale(float)} uses {@code ModelScaler.value(scale)} and
@@ -133,9 +135,92 @@ public final class TrackerModelHandle implements ModelHandle {
         this.tracker.update(TrackerUpdateAction.tint(rgb));
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>{@code previousTint()} is the only thing BetterModel offers, and it swaps a bone's {@code tint}
+     * and {@code previousTint} fields rather than resetting either — see
+     * {@link TrackerRenderBinding#clearBoneTint} for the full account and for how that one reached a live
+     * server. The two paths deliberately behave the same way here; a difference between them would be a
+     * second contract nobody could discover.
+     */
+    @Override
+    public void clearTint() {
+        this.tracker.update(TrackerUpdateAction.previousTint());
+    }
+
+    @Override
+    public void setVisible(boolean visible) {
+        this.tracker.update(TrackerUpdateAction.togglePart(visible));
+    }
+
+    @Override
+    public void setBoneVisible(@NotNull String boneName, boolean visible) {
+        Objects.requireNonNull(boneName, "boneName");
+        this.tracker.update(
+                TrackerUpdateAction.togglePart(visible),
+                BonePredicate.name(boneName).withChildren());
+    }
+
+    @Override
+    public void setBoneTint(@NotNull String boneName, int rgb) {
+        Objects.requireNonNull(boneName, "boneName");
+        this.tracker.update(
+                TrackerUpdateAction.tint(rgb),
+                BonePredicate.name(boneName).withChildren());
+    }
+
+    /** {@inheritDoc} <p>{@link #clearTint()}'s undo semantics, per bone. See there. */
+    @Override
+    public void clearBoneTint(@NotNull String boneName) {
+        Objects.requireNonNull(boneName, "boneName");
+        this.tracker.update(
+                TrackerUpdateAction.previousTint(),
+                BonePredicate.name(boneName).withChildren());
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>{@code TrackerUpdateAction.glow(false)} is {@code Glow.FALSE}, whose {@code test} is
+     * {@code bone.applyAtDisplay(predicate, display -> display.glow(false))} — a plain assignment that
+     * arms {@code forceUpdate(true)} exactly as {@code Glow.TRUE} does. So one call takes an outline off
+     * however many turned it on, which is the opposite of the tint two methods up.
+     *
+     * <p>{@code withChildren()} because a lamp is usually a parent of the geometry that lights up, and
+     * because it is what the rig pipeline's namesake does: a consumer switching between the two paths
+     * must not get a different subtree.
+     */
+    @Override
+    public void setBoneGlowing(@NotNull String boneName, boolean glowing) {
+        Objects.requireNonNull(boneName, "boneName");
+        this.tracker.update(
+                TrackerUpdateAction.glow(glowing),
+                BonePredicate.name(boneName).withChildren());
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <h2>The rotator goes with the supplier, for {@link TrackerRenderBinding#setRotation}'s reason</h2>
+     * A tracker's default {@code ModelRotator.YAW} maps every rotation through
+     * {@code new ModelRotation(0, y)}, so the pitch a caller supplies here was discarded on its way to
+     * the wire exactly as it was on the rig pipeline's path. That argument is written out once, on
+     * {@link TrackerRenderBinding#setRotation}; this is the same two writes in the same order.
+     *
+     * <h2>Widened deliberately, and the blast radius is one method rather than every model</h2>
+     * Nothing in this engine ever hands the component API a pitch today — a creature or a decoration only
+     * ever receives a yaw — so this changes no model this build produces. What it changes is what the
+     * <em>published</em> {@code Model.setRotation(pitch, yaw)} means: before, a consumer passing a pitch
+     * got silence, which is the shape this project refuses. Confined to this method rather than set when
+     * the handle is built, because until a caller replaces the supplier the tracker's own is
+     * {@code EntityBodyRotator}, whose {@code x} is the entity's unclamped pitch — so an as-is rotator
+     * installed at construction would tilt every model in the component API with the entity under it.
+     */
     @Override
     public void setRotation(float pitchDegrees, float yawDegrees) {
         this.tracker.rotation(() -> new ModelRotation(pitchDegrees, yawDegrees));
+        this.tracker.rotator(ModelRotator.DEFAULT);
     }
 
     /**

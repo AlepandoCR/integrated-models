@@ -3,6 +3,7 @@ package pandastic.studio.models.internal.command;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.TextComponent;
 import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
+import net.kyori.adventure.text.minimessage.tag.resolver.TagResolver;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.jetbrains.annotations.Contract;
 import org.jetbrains.annotations.NotNull;
@@ -39,6 +40,26 @@ import java.util.Objects;
  * columns are padded with spaces. A console is monospaced and keeps the columns; a chat window is not and
  * loses the alignment while keeping the order, the colour and every figure. That is the degradation worth
  * accepting — the alternative is two layouts, and then two things to keep in step.
+ *
+ * <h2>Which placeholders are parsed, and why it is not a free choice</h2>
+ * Two kinds of value are substituted into these templates and they need opposite treatment:
+ *
+ * <ul>
+ *   <li><strong>A value the <em>operator</em> wrote.</strong> The verdict word, a part label, a metric
+ *       label, a gap sentence, a note: every one of those is a key in {@code command.yml} whose own
+ *       comment says "MiniMessage", so it has to be <em>parsed</em>, which is what {@link #styled} does.
+ *       Substituting one through {@code Placeholder.unparsed} prints the operator's own tags back at them
+ *       as text — {@code <green>healthy} rather than a green {@code healthy} — which is exactly what the
+ *       two most-read lines of the health report did until this was written down.</li>
+ *   <li><strong>A value something else produced.</strong> A figure this plugin counted, a renderer name,
+ *       the reason an adapter was passed over. Those stay unparsed, by way of
+ *       {@link MenuText#placeholder}: a backend's name or an exception's message can contain anything,
+ *       and parsing it would let text this plugin did not author decide what the rest of the line looks
+ *       like.</li>
+ * </ul>
+ *
+ * The split is the same one {@link MenuText} draws between {@code placeholder} and {@code swatch}. The
+ * test for a new placeholder is "did a human type this into a YAML file", and nothing else.
  */
 public final class StatusReport {
 
@@ -85,7 +106,7 @@ public final class StatusReport {
         final List<Component> lines = new ArrayList<>();
 
         addTitle(lines, settings.box(), MenuText.optional(labels.title(),
-                MenuText.placeholder("verdict", labels.verdictWord(verdict)),
+                styled("verdict", labels.verdictWord(verdict)),
                 MenuText.placeholder("parts", status.partCount()),
                 MenuText.placeholder("degraded", status.countOf(StatusSnapshot.State.DEGRADED)),
                 MenuText.placeholder("down", status.countOf(StatusSnapshot.State.DOWN))));
@@ -94,7 +115,7 @@ public final class StatusReport {
         lines.addAll(drawRows(rows, settings.box()));
 
         final Component summary = MenuText.optional(labels.summary(),
-                MenuText.placeholder("verdict", labels.verdictWord(verdict)),
+                styled("verdict", labels.verdictWord(verdict)),
                 MenuText.placeholder("ok", status.countOf(StatusSnapshot.State.OK)),
                 MenuText.placeholder("degraded", status.countOf(StatusSnapshot.State.DEGRADED)),
                 MenuText.placeholder("down", status.countOf(StatusSnapshot.State.DOWN)),
@@ -110,7 +131,7 @@ public final class StatusReport {
                     continue;
                 }
                 final Component line = MenuText.optional(labels.gapLine(),
-                        Placeholder.component("gap", MenuText.of(sentence)));
+                        styled("gap", sentence));
                 if (line != null) {
                     lines.add(line);
                 }
@@ -291,7 +312,7 @@ public final class StatusReport {
         }
         rows.add(new Row(
                 orEmpty(MenuText.optional(labels.partCell(),
-                        MenuText.placeholder("part", partName))),
+                        styled("part", partName))),
                 orEmpty(MenuText.optional(labels.stateCell(state))),
                 orEmpty(detail)));
     }
@@ -368,7 +389,9 @@ public final class StatusReport {
         }
         rows.add(new Row(
                 orEmpty(MenuText.optional(labels.metricCell(),
-                        MenuText.placeholder("metric", metricName))),
+                        styled("metric", metricName))),
+                // The value is a number this plugin counted, so it stays unparsed; see the class
+                // documentation for the split.
                 orEmpty(MenuText.optional(labels.valueCell(),
                         MenuText.placeholder("value", value))),
                 note == null
@@ -465,5 +488,30 @@ public final class StatusReport {
     /** {@code candidate}, or an empty component when the template it came from was blank. */
     private static @NotNull Component orEmpty(@Nullable Component candidate) {
         return candidate == null ? Component.empty() : candidate;
+    }
+
+    /**
+     * A placeholder whose value is itself a configured MiniMessage fragment.
+     *
+     * <p>Every value reaching this method is a {@code command.yml} key, and every one of those keys is
+     * documented as MiniMessage — so the fragment is parsed first and substituted as a finished
+     * component. The alternative, substituting the source text, prints the operator's own tags: that is
+     * how {@code status.health.verdictHealthy}, whose default is {@code <green>healthy}, reached both of
+     * the health report's two unconditional lines as the literal nine characters {@code <green>h…}.
+     *
+     * <p>Parsing here is also what keeps the column alignment honest, because a cell's width is measured
+     * from the rendered component: a part label styled {@code <bold>rigs} is four columns wide once
+     * parsed and eleven while it is still text, and the unparsed form would have padded every other row
+     * to match a width nobody can see.
+     *
+     * <p>Note what this is <strong>not</strong> for: anything that did not come out of a configuration
+     * file. See the class documentation.
+     *
+     * @param name     the tag name, as it appears in angle brackets
+     * @param fragment the configured MiniMessage source to substitute
+     * @return the resolver
+     */
+    private static @NotNull TagResolver styled(@NotNull String name, @NotNull String fragment) {
+        return Placeholder.component(name, MenuText.of(fragment));
     }
 }

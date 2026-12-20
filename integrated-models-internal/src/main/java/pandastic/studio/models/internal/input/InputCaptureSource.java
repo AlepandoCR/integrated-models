@@ -99,4 +99,27 @@ public interface InputCaptureSource {
     default void detach(@NotNull Player player) {
         // Nothing per-player by default.
     }
+
+    /**
+     * Re-reads whatever the server already knows about {@code player}'s input.
+     *
+     * <p>Separate from {@link #attach(Player)} because it is a different operation on a different
+     * occasion: attaching installs machinery once, and this re-reads a value whenever our view of it may
+     * have diverged from the server's. Only the platform source can do it, because only the platform
+     * exposes the <em>retained</em> input rather than a change notification — a packet source sees
+     * changes and nothing else, so for it this is correctly a no-op.
+     *
+     * <p>Why it has to exist at all: the client sends its input only when it changes, so a player whose
+     * published state we dropped — they died, they changed world — would not be observed again until
+     * they let go of whatever they are holding. A clear without a re-read is therefore the same class of
+     * bug as the staleness window that was removed in 2.0.0, in a narrower window.
+     *
+     * <p>Called from the thread that owns {@code player}, which is where the platform's own lifecycle
+     * events already are.
+     *
+     * @param player the player whose retained input to publish
+     */
+    default void resync(@NotNull Player player) {
+        // Nothing to re-read; see the platform source for the one that can.
+    }
 }

@@ -92,6 +92,16 @@ public final class VehicleBinderImpl implements VehicleBinder {
     private final @Nullable InputFaultSink controllerFaults;
 
     /**
+     * Where every vehicle this binder creates finds the third-party elements on its riders' HUD.
+     *
+     * <p>One registry for the whole server, because that is what a HUD element <em>is</em>: a plugin that
+     * did not create the vehicle registers once at enable, and every vehicle on the server reads the same
+     * snapshot. A registry per binder would mean an element contributed to some vehicles and not others
+     * with nothing describing which.
+     */
+    private final @NotNull VehicleHudRegistryImpl hudElements;
+
+    /**
      * Every vehicle handed out and not yet torn down.
      *
      * <p>A concurrent set because vehicles are created from whichever thread owns their root and remove
@@ -180,6 +190,39 @@ public final class VehicleBinderImpl implements VehicleBinder {
             @Nullable RiderInputSource inputs,
             @Nullable InputFaultSink controllerFaults
     ) {
+        this(hosts, visuals, settings, clock, logger, chartSink, registry, inputs, controllerFaults,
+                null);
+    }
+
+    /**
+     * @param hosts    how an entity becomes something this layer may drive
+     * @param visuals  where a vehicle's model comes from, or {@link VehicleVisualFactory#NONE}
+     * @param settings where the bounds, the clamps and the control period come from
+     * @param clock    the monotonic clock every control step differences
+     * @param logger   where a control step that threw is reported
+     * @param chartSink where each vehicle's seat chart is written
+     * @param registry where every vehicle this binder creates is published
+     * @param inputs   where every vehicle reads its riders' input, or {@code null} for the
+     *                 movement-only fallback
+     * @param controllerFaults where a consumer's {@code VehicleController} goes when it throws, or
+     *                         {@code null} for the unconfigured fallback
+     * @param hudElements the server-wide HUD element registry, or {@code null} for a binder on a server
+     *                    that has none. {@code null} gives every vehicle a dispatch with an empty
+     *                    registry rather than no HUD at all, which is the honest identity: a consumer's
+     *                    own template still renders, and there is simply nothing for its slots to carry
+     */
+    public VehicleBinderImpl(
+            @NotNull VehicleHostFactory hosts,
+            @NotNull VehicleVisualFactory visuals,
+            @NotNull VehicleSettingsSource settings,
+            @NotNull SimulationClock clock,
+            @NotNull SimulationLogger logger,
+            @NotNull SeatChartSink chartSink,
+            @NotNull ModelManager registry,
+            @Nullable RiderInputSource inputs,
+            @Nullable InputFaultSink controllerFaults,
+            @Nullable VehicleHudRegistryImpl hudElements
+    ) {
         this.hosts = Objects.requireNonNull(hosts, "hosts");
         this.visuals = Objects.requireNonNull(visuals, "visuals");
         this.settings = Objects.requireNonNull(settings, "settings");
@@ -189,6 +232,11 @@ public final class VehicleBinderImpl implements VehicleBinder {
         this.registry = Objects.requireNonNull(registry, "registry");
         this.inputs = inputs;
         this.controllerFaults = controllerFaults;
+        // Resolved here rather than per vehicle: a binder with no registry to borrow gets one empty one,
+        // for the life of the binder, rather than a null the creation path has to branch on.
+        this.hudElements = hudElements == null
+                ? new VehicleHudRegistryImpl(() -> 0)
+                : hudElements;
     }
 
     @Override
@@ -267,8 +315,13 @@ public final class VehicleBinderImpl implements VehicleBinder {
         final InputFaultSink faults = this.controllerFaults == null
                 ? VehicleImpl.reportingThrough(this.logger)
                 : this.controllerFaults;
+        // Built here rather than inside the vehicle, because the registry is the server's: a vehicle must
+        // not know how to reach one, and a consumer that supplied no template gets the shared inert
+        // dispatch instead of an object per vehicle.
+        final VehicleHudDispatch hud = VehicleHudDispatch.of(
+                setup.hud(), this.hudElements, faults, rig.getName());
         final VehicleImpl vehicle = new VehicleImpl(rig, effective, host, visual, this.settings,
-                this.clock, this.logger, this.chartSink, setup, source, faults, pilot,
+                this.clock, this.logger, this.chartSink, setup, source, faults, pilot, hud,
                 this::unregister);
         // Registered before it is started, so a start that fails halfway tears itself out of both
         // collections through the same teardown every other exit uses.
@@ -308,6 +361,19 @@ public final class VehicleBinderImpl implements VehicleBinder {
      * the api gaining a dependency on it, and a vehicle cannot inherit after construction without its
      * profile being mutable.
      *
+     * <h2>Rebuilt through the CANONICAL constructor, and that is a fixed defect rather than a style</h2>
+     * This method used to call the eleven-argument compatibility form, which supplies identities for
+     * everything it does not take — so inheriting a terrain response silently erased the consumer's whole
+     * drift: {@code driftTurnMultiplier} went back to the neutral one and {@code driftMinSpeed} to zero,
+     * which with an inherited response whose drift lean is zero makes {@link VehicleProfile#drifts()}
+     * answer false. The jump key then stopped being read for the life of the vehicle with nothing
+     * logged. The shipped sled never saw it because it declares a response of its own and returns above.
+     *
+     * <p>The lesson generalises and is the reason this note exists: a compatibility constructor's job is
+     * to let an <em>old caller</em> keep working, and using one to copy a <em>new</em> value object
+     * replaces every component it does not mention with an identity. So this rebuild names all fifteen,
+     * and adding a sixteenth is a compile error here — which is what it has to be.
+     *
      * @param profile what the calling plugin described
      * @param current the configuration generation this whole creation is being decided against
      * @return the profile the vehicle will actually drive under
@@ -336,9 +402,13 @@ public final class VehicleBinderImpl implements VehicleBinder {
                     profile.frictionPerTick(),
                     profile.turnRateDegreesPerTick(),
                     profile.boostMultiplier(),
+                    profile.driftTurnMultiplier(),
+                    profile.driftMinSpeedBlocksPerTick(),
+                    profile.turnAuthorityAtTopSpeed(),
                     profile.controlScheme(),
                     profile.kind(),
-                    inherited);
+                    inherited,
+                    profile.motor());
         } catch (final IllegalArgumentException refused) {
             // Reported against the pair rather than against the file, because neither half is wrong on
             // its own: the operator's default is legal for the kind and the plugin's profile is legal

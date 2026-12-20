@@ -7,7 +7,7 @@ import org.jetbrains.annotations.Nullable;
 import pandastic.studio.models.api.model.component.animation.AnimationMetadata;
 
 /**
- * One model rendered on one entity by the component API, and the sixteen operations that API performs
+ * One model rendered on one entity by the component API, and the twenty-two operations that API performs
  * on it.
  *
  * <h2>Why this is not {@link pandastic.studio.models.internal.binding.RenderBinding}</h2>
@@ -25,10 +25,19 @@ import pandastic.studio.models.api.model.component.animation.AnimationMetadata;
  *
  * <h2>Every method names its caller</h2>
  * {@link #close()} and {@link #isClosed()} are {@code ModelImpl}'s; {@link #hide(Player)} and
- * {@link #show(Player)} are {@code ModelImpl}'s viewer methods; the ten visual setters are
+ * {@link #show(Player)} are {@code ModelImpl}'s viewer methods; the sixteen visual setters are
  * {@link pandastic.studio.models.internal.model.component.decoration.ModelDecoratorImpl}'s, one each;
  * and the two animation methods are
  * {@link pandastic.studio.models.internal.model.component.animation.ModelAnimatorImpl}'s.
+ *
+ * <p>Six of the sixteen arrived in 2.1.0 — {@link #clearTint()}, {@link #setVisible(boolean)} and the
+ * four per-bone operations. Before them the component API's published
+ * {@code Model.setBoneGlow(bone, false)} had nowhere to go and was discarded without a word; the
+ * {@code RenderBinding} seam beside this one had carried all six since it was written, which is what
+ * made the asymmetry invisible. They are abstract like everything else here, deliberately: a
+ * {@code default {}} would let a second backend reacquire exactly the silence they were added to remove,
+ * and unlike {@code RenderBinding}'s per-bone group — defaulted for a backend with no pose sink to put a
+ * transform in — there is nothing a renderer needs in order to recolour a bone it is already drawing.
  *
  * <h2>Threading</h2>
  * Every method touches renderer state belonging to an entity, so all of them are called from the thread
@@ -105,6 +114,49 @@ public interface ModelHandle {
 
     /** Caller: {@code ModelDecoratorImpl.setRotation(float, float)}. Degrees, pitch then yaw. */
     void setRotation(float pitchDegrees, float yawDegrees);
+
+    /**
+     * Caller: {@code ModelDecoratorImpl.clearTint()}.
+     *
+     * <p>Whatever the renderer offers for "stop tinting", which on the shipped backend is an
+     * <strong>undo</strong> of the last tint rather than a reset — so this is not idempotent, and the
+     * api says so where a consumer reads it. Not papered over here: the resting colour belongs to the
+     * model rather than to this layer, and inventing one would repaint bones another plugin tinted.
+     */
+    void clearTint();
+
+    /** Caller: {@code ModelDecoratorImpl.setVisible(boolean)}. Every bone, without changing viewers. */
+    void setVisible(boolean visible);
+
+    /**
+     * Caller: {@code ModelDecoratorImpl.setBoneVisible(String, boolean)}.
+     *
+     * <p>The bone and its children, matched by the renderer's own bone identifiers. The four per-bone
+     * operations take the name rather than an index because this seam has no rig: a component-API model
+     * drives the renderer's authored model with none of our bones resolved, which is what
+     * {@code Rig.modelOnly} means.
+     */
+    void setBoneVisible(@NotNull String boneName, boolean visible);
+
+    /** Caller: {@code ModelDecoratorImpl.setBoneTint(String, int)}. The bone and its children. */
+    void setBoneTint(@NotNull String boneName, int rgb);
+
+    /**
+     * Caller: {@code ModelDecoratorImpl.clearBoneTint(String)}.
+     *
+     * <p>{@link #clearTint()}'s undo semantics, per bone. See there.
+     */
+    void clearBoneTint(@NotNull String boneName);
+
+    /**
+     * Caller: {@code ModelDecoratorImpl.setBoneGlowing(String, boolean)}.
+     *
+     * <p>{@code false} is an assignment and not an undo, which is what makes one call enough to take an
+     * outline off however many turned it on. That is a property of the renderer's own glow action rather
+     * than of this seam, and it is stated here because the tint two methods up behaves the opposite way
+     * and the two are easy to assume symmetric.
+     */
+    void setBoneGlowing(@NotNull String boneName, boolean glowing);
 
     /**
      * Plays a named animation clip the model declares.

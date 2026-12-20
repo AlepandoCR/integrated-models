@@ -6,6 +6,7 @@ import org.jetbrains.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import pandastic.studio.models.api.binding.RiggedModel;
 import pandastic.studio.models.api.rig.Rig;
+import pandastic.studio.models.internal.render.RollableModel;
 
 import java.util.Optional;
 import java.util.UUID;
@@ -88,8 +89,44 @@ class RiggedVehicleVisualTest {
         assertSame(SeatLocators.NONE, visual.locators());
     }
 
+    @Test
+    void theRollLeavesThroughTheSinkWhileThePitchAndTheYawLeaveThroughTheRenderer() {
+        // The defect this routing fixes. The renderer's whole-model rotation is a two-component record,
+        // so the roll handed to setRotation had nowhere to go and the bank was computed, blended, bounded
+        // and discarded. It now goes through the capability the pose sink is behind, which is a separate
+        // call because it is a separate mechanism.
+        final RollingModel model = new RollingModel();
+        final RiggedVehicleVisual visual = new RiggedVehicleVisual(model, SeatLocatorSource.NONE);
+
+        visual.setBodyRotation(-12F, 90F, 7.5F);
+
+        assertAll(
+                () -> assertEquals(-12F, model.pitchDegrees),
+                () -> assertEquals(90F, model.yawDegrees),
+                () -> assertEquals(1, model.rotationCount, "the renderer's rotation is set once"),
+                () -> assertEquals(7.5F, model.rollDegrees, "and the roll actually arrives"),
+                () -> assertEquals(1, model.rollCount)
+        );
+    }
+
+    @Test
+    void aModelThatCannotRollStillGetsItsPitchAndYaw() {
+        // Refusing the whole rotation over the one component a backend cannot express would cost the
+        // pitch and the heading too, and the heading is what keeps the model facing where it is going.
+        final RecordingModel model = new RecordingModel();
+        final RiggedVehicleVisual visual = new RiggedVehicleVisual(model, SeatLocatorSource.NONE);
+
+        visual.setBodyRotation(-12F, 90F, 7.5F);
+
+        assertAll(
+                () -> assertEquals(-12F, model.pitchDegrees),
+                () -> assertEquals(90F, model.yawDegrees),
+                () -> assertEquals(1, model.rotationCount)
+        );
+    }
+
     /** A rigged model that remembers its own lifecycle, which is all this adapter touches. */
-    private static final class RecordingModel implements RiggedModel {
+    private static class RecordingModel implements RiggedModel {
 
         private final @NotNull Rig rig = VehicleFixtures.rig();
         private final @NotNull UUID id = UUID.randomUUID();
@@ -109,6 +146,17 @@ class RiggedVehicleVisualTest {
         private boolean alive;
         private boolean spent;
         private int despawnCount;
+
+        float pitchDegrees = Float.NaN;
+        float yawDegrees = Float.NaN;
+        int rotationCount;
+
+        @Override
+        public void setRotation(float pitchDegrees, float yawDegrees) {
+            this.pitchDegrees = pitchDegrees;
+            this.yawDegrees = yawDegrees;
+            this.rotationCount++;
+        }
 
         @Override
         public @NotNull Rig getRig() {
@@ -142,6 +190,26 @@ class RiggedVehicleVisualTest {
         @Override
         public boolean isSpawned() {
             return this.alive;
+        }
+    }
+
+    /**
+     * The same model with the roll capability on it, which is what a real bound rig is: the roll reaches
+     * the client through the per-bone transforms a bound rig's sink writes, so only a model that has one
+     * can carry it.
+     */
+    private static final class RollingModel extends RecordingModel implements RollableModel {
+
+        private float rollDegrees = Float.NaN;
+        private int rollCount;
+
+        @Override
+        public void setBodyRoll(float rollDegrees) {
+            if (!Float.isFinite(rollDegrees)) {
+                throw new IllegalArgumentException("Body roll must be finite, got " + rollDegrees);
+            }
+            this.rollDegrees = rollDegrees;
+            this.rollCount++;
         }
     }
 }

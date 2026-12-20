@@ -68,6 +68,29 @@ public interface Decoration extends RiggedModel {
     }
 
     /**
+     * {@inheritDoc}
+     *
+     * <p><strong>A decoration ignores this</strong>, and is the second kind that does after
+     * {@link pandastic.studio.models.api.vehicle.Vehicle}. A decoration's rotation already has exactly
+     * one writer — {@link #getPlacement()}, whose pitch and yaw the renderer reads as the model's
+     * whole-model rotation. A value set from outside that would be replaced by the next
+     * {@link #moveTo(DecorationPlacement)}, including a move to the position the decoration is already
+     * standing at, so the operation would appear to work and then silently undo itself on the next thing
+     * anybody did.
+     *
+     * <p>{@code moveTo} is how a decoration is turned. Every other appearance operation on
+     * {@link Model} <em>is</em> honoured: a decoration tints, glows, scales, hides and recolours one bone
+     * like any other model, and has done since 2.1.0.
+     *
+     * @param pitchDegrees ignored
+     * @param yawDegrees   ignored
+     */
+    @Override
+    default void setRotation(float pitchDegrees, float yawDegrees) {
+        // The placement owns a decoration's rotation. See above.
+    }
+
+    /**
      * The world this decoration stands in, fixed for its whole life.
      *
      * <p>A decoration cannot be moved across worlds: the renderer's registry and the set of players who

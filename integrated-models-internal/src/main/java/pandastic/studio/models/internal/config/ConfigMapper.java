@@ -5,6 +5,8 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import pandastic.studio.models.api.ai.AiActivity;
 import pandastic.studio.models.api.ai.AiBounds;
+import pandastic.studio.models.api.animation.PoseAnimationBounds;
+import pandastic.studio.models.api.boss.BossBounds;
 import pandastic.studio.models.api.input.InputTuning;
 import pandastic.studio.models.api.locomotion.BindingBounds;
 import pandastic.studio.models.api.locomotion.GaitTuning;
@@ -17,11 +19,13 @@ import pandastic.studio.models.api.rig.ProfileBounds;
 import pandastic.studio.models.api.rig.ProfileDefaults;
 import pandastic.studio.models.api.rig.RigBounds;
 import pandastic.studio.models.api.rig.SeatBounds;
+import pandastic.studio.models.api.vehicle.FlightBounds;
+import pandastic.studio.models.api.vehicle.MotorBounds;
 import pandastic.studio.models.api.vehicle.TerrainBounds;
 import pandastic.studio.models.api.vehicle.TerrainResponse;
 import pandastic.studio.models.api.vehicle.VehicleBounds;
 import pandastic.studio.models.internal.menu.ModelAppearance;
-import pandastic.studio.models.internal.render.AnimationOwnership;
+import pandastic.studio.models.api.rig.AnimationOwnership;
 import pandastic.studio.models.internal.rig.RigDiagnostic;
 import pandastic.studio.models.internal.sim.ClipSelector;
 import pandastic.studio.models.internal.sim.ClipSettings;
@@ -102,8 +106,79 @@ public final class ConfigMapper {
     /** Ceiling on the angular amplitudes, in radians. Half a turn is already past anatomy. */
     private static final float MAX_AMPLITUDE_RADIANS = (float) Math.PI;
 
+    /**
+     * The largest single hit a player can plausibly land, in the platform's own damage units.
+     *
+     * <p>An input-sanity figure (category 4) and nothing reads it to decide what a hit costs. A netherite
+     * axe with Sharpness V, critical, is about twenty points; this is the figure cross-file check A
+     * multiplies by the two conversion ceilings to catch "one hit kills any boss this file admits". It is
+     * written down here rather than configured for exactly the reason the four permitted literal categories
+     * exist: a key for it would let an operator configure away the check, and the only two outcomes of
+     * changing it are "the check is looser" and "the check is tighter than any real weapon".
+     */
+    private static final double PLAUSIBLE_PLAYER_HIT = 20.0D;
+
+    /**
+     * Ceiling on a boss's pool, in this plugin's own health units.
+     *
+     * <p>An input-sanity ceiling on a key that is itself a ceiling, which is the shape every other
+     * {@code max…} in this class has. A pool is a {@code double}; past about {@code 1e15} a hit of one point
+     * stops moving it at all, so a figure above that would describe a boss nothing can damage. This is three
+     * orders of magnitude below that, which is where a misplaced decimal point still gets caught.
+     */
+    private static final double MAX_BOSS_POOL = 1.0E15D;
+
+    /**
+     * Ceiling on an arena's reach, in blocks.
+     *
+     * <p>Twice the largest simulation distance a server realistically runs. The key itself is a correctness
+     * bound rather than a cost one — an arena wider than the view distance counts players who cannot see the
+     * fight — so what this catches is a figure typed in centimetres.
+     */
+    private static final double MAX_ARENA_RADIUS_BLOCKS = 1_024.0D;
+
     /** Ceiling on the blend and clamp durations, in seconds. */
     private static final float MAX_DURATION_SECONDS = 10F;
+
+    /**
+     * Ceiling on an animation blend ramp, in ticks.
+     *
+     * <p>An input-sanity ceiling. Two hundred ticks is ten seconds, which is longer than any animation this
+     * format is for — and a ramp longer than the animation's own duration is already reported as a warning
+     * naming both numbers, so what is left for this to catch is a figure typed in milliseconds.
+     */
+    private static final int MAX_BLEND_TICKS = 200;
+
+    /**
+     * Ceiling on how many bones one animation file may name, and on how many keyframes one of its channels
+     * may carry.
+     *
+     * <p>An input-sanity ceiling on two keys that are themselves input-sanity ceilings, which is the shape
+     * {@code MAX_BOSS_POOL} has. The rig bone ceiling is bounded at 65 536 for the same reason and this is
+     * two orders below it, because an animation is hand-authored where a rig may be generated from a model.
+     */
+    private static final int MAX_ANIMATION_ELEMENTS = 4_096;
+
+    /**
+     * Ceiling on how many animations may be live on one model at once.
+     *
+     * <p>The one animation key that bounds per-step work, so this is the one whose ceiling is about cost:
+     * the stage walks every live animation's every track every step, and at 256 times the track ceiling one
+     * model would be sixteen thousand track evaluations per step. Nothing reads it to decide how a bone
+     * moves.
+     */
+    private static final int MAX_CONCURRENT_ANIMATIONS = 256;
+
+    /**
+     * Ceiling on how often an animation may change a stepped channel, in transitions per second.
+     *
+     * <p>An input-sanity ceiling, and the derivation is the client's own tick: a renderer state change is
+     * consumed once per client tick like everything else, so twenty a second is the most that can produce
+     * twenty distinct visible changes and a figure above it buys dispatches nobody sees. Deliberately
+     * <em>not</em> checked against {@code render.yml}'s {@code emissionHz} — see the key's own comment for
+     * why that relation is a derivation rather than an invariant.
+     */
+    private static final int MAX_BONE_STATE_TRANSITIONS_PER_SECOND = EmissionCadence.CLIENT_TICK_HZ;
 
     /**
      * Ceiling on an input gesture window, in milliseconds.
@@ -234,6 +309,71 @@ public final class ConfigMapper {
     private static final float MAX_VEHICLE_BOOST_MULTIPLIER = 16F;
 
     /**
+     * Ceiling on the operator's drift turn ceiling.
+     *
+     * <p>An input-sanity figure, and separate from the boost ceiling above because it bounds a different
+     * kind of multiplier — a turn rate rather than a speed — and sharing one constant would make a future
+     * edit to either silently move the other. Four is already a vehicle that rotates four times faster in
+     * a drift than its own profile says it can turn, which is a pivot and not a corner; the real
+     * constraint is the product check {@code VehicleProfile.requireWithin} performs against
+     * {@code maxTurnRateDegreesPerTick}, and nothing reads this to decide how a vehicle drifts.
+     */
+    private static final float MAX_VEHICLE_DRIFT_TURN_MULTIPLIER = 4F;
+
+    /**
+     * Ceiling on the operator's heat speed ceiling.
+     *
+     * <p>An input-sanity figure, and its own constant rather than the boost's for the reason the drift's
+     * is its own: it bounds a different multiplier, and sharing one would make a future edit to either
+     * silently move the other. Four times top speed is far past anything a furnace means, and the real
+     * constraint is the pair of cross-file product checks against the two teleport thresholds — which
+     * bite well below this and which name the key that has to come down. Nothing reads this to decide
+     * how fast a hot vehicle goes.
+     */
+    private static final float MAX_VEHICLE_HEAT_SPEED_MULTIPLIER = 4F;
+
+    /**
+     * Ceiling on the operator's heat torque ceiling.
+     *
+     * <p>An input-sanity figure, and deliberately looser than the speed one above because torque has no
+     * teleport hazard at all: it only changes how fast a vehicle reaches a speed the rails already
+     * bound. Sixteen times a profile's own acceleration is a vehicle that reaches top speed in under a
+     * tick, which is a switch rather than a machine but costs the server nothing; the real constraint is
+     * the product check {@code VehicleProfile.requireWithin} performs against
+     * {@code maxAccelerationBlocksPerTickSquared}.
+     */
+    private static final float MAX_VEHICLE_HEAT_TORQUE_MULTIPLIER = 16F;
+
+    /**
+     * Ceiling on how often a rider HUD may be re-sent, in sends per second.
+     *
+     * <p>An input-sanity figure catching a misplaced decimal point, not a judgement about smoothness. The
+     * client consumes an action bar once per client tick, so twenty a second is the most a send can
+     * change anything at all and everything above it is bandwidth nobody sees — the same protocol fact
+     * {@code EmissionCadence.CLIENT_TICK_HZ} states for the pose pipeline. The useful figure is a small
+     * fraction of this and is the operator's own key.
+     */
+    private static final float MAX_VEHICLE_HUD_SENDS_PER_SECOND = 20F;
+
+    /**
+     * Ceiling on the rendered width of one rider HUD line, in characters.
+     *
+     * <p>An input-sanity figure. A chat line is bounded at 256 characters by the protocol and an action
+     * bar is far narrower than that on screen, so a ceiling here only catches a file that meant to say
+     * something else — the useful figure is sixty to eighty, which is where the screen edge clips it.
+     */
+    private static final int MAX_VEHICLE_HUD_LINE_WIDTH = 256;
+
+    /**
+     * Ceiling on how many rider HUD elements plugins may register in total.
+     *
+     * <p>An input-sanity figure, the role {@code input.yml}'s binding ceiling plays for a registry a
+     * third plugin writes to. Each element is one call per rider per refresh, so the figure that matters
+     * is small; this only catches a decimal point.
+     */
+    private static final int MAX_VEHICLE_HUD_ELEMENTS = 256;
+
+    /**
      * Ceiling on a terrain angle, in degrees.
      *
      * <p>A geometric fact rather than an input-sanity figure, in the sense
@@ -255,6 +395,18 @@ public final class ConfigMapper {
     private static final float MAX_TERRAIN_STEP_HEIGHT_BLOCKS = 4F;
 
     /**
+     * Largest velocity component the platform will accept without complaining, in blocks per tick.
+     *
+     * <p>An input-sanity ceiling, and the one whose figure is <strong>quoted rather than chosen</strong>.
+     * {@code CraftEntity.setVelocity} asks {@code isUnsafeVelocity(Vector)}, which tests each of the three
+     * components against {@code ±4.0} (bytecode 16–63 of that method on the 26.3 server) and stores an
+     * {@code Exception} into {@code CraftServer.excessiveVelEx} when any of them is outside — so a
+     * configuration that permits a larger launch buys a server warning per jump and nothing else. Nothing
+     * reads this to decide how a vehicle moves; it only bounds what a file may say.
+     */
+    private static final float MAX_SAFE_VELOCITY_BLOCKS_PER_TICK = 4F;
+
+    /**
      * Ceiling on a vehicle's control period, in ticks.
      *
      * <p>An input-sanity figure. A vehicle whose position is decided once a second is not a vehicle a
@@ -266,13 +418,30 @@ public final class ConfigMapper {
      * Ceiling on the distance a vehicle may move before its ground is read again, in blocks.
      *
      * <p><strong>Structure rather than an input-sanity figure</strong>, and derived rather than written:
-     * it is the run the terrain probe looks along, so a vehicle that has moved this far is standing in
-     * the column its last reading described as the one ahead. A deadband past it names a reading that is
-     * not stale but is about different ground, and the sampler re-reads at this distance whatever the
-     * file says — so a larger value would be a key an operator could set and watch do nothing.
+     * it is the width of one column of the world, so a vehicle that has moved this far has left the
+     * column it was in when the reading was taken, and every distance in that reading — the run to the
+     * obstacle, the clearance to its face — is now wrong by a whole column. A deadband past it names a
+     * reading that is not stale but is about different ground, and the sampler re-reads at this distance
+     * whatever the file says — so a larger value would be a key an operator could set and watch do
+     * nothing.
+     *
+     * <p>Note this is <em>not</em> the probe's look-ahead, which is no longer one column and is no longer
+     * a constant: see {@code terrain.maxProbeColumnsAhead} and
+     * {@code TerrainSampling#probeRunBlocks}. The two were the same number until 2.0.0 and the
+     * coincidence is gone; what makes this one a column is that a column is where the vehicle stands.
      */
     private static final float MAX_TERRAIN_SAMPLE_DEADBAND_BLOCKS =
             pandastic.studio.models.internal.vehicle.TerrainSample.PROBE_RUN_BLOCKS;
+
+    /**
+     * Ceiling on how many columns ahead one reading of the ground may walk.
+     *
+     * <p>An input-sanity figure, and a generous one: the look-ahead a climb needs is the vehicle's speed
+     * times the ticks it spends rising plus the ticks between two readings, and at this file's own speed
+     * and duration ceilings that is under eight blocks. Past it an operator is paying for columns no
+     * vehicle this server permits can reach while a climb is still in flight.
+     */
+    private static final int MAX_TERRAIN_PROBE_COLUMNS = 8;
 
     /**
      * Ceiling on a turn before a vehicle's ground is read again, in degrees.
@@ -684,10 +853,13 @@ public final class ConfigMapper {
     }
 
     /**
-     * Validates every loaded configuration and builds the snapshot they describe.
+     * Validates the loaded configurations and builds the snapshot they describe, taking the declared
+     * defaults for {@code boss.yml}.
      *
-     * <p>The snapshot comes back at revision {@link ConfigSnapshot#UNPUBLISHED}; stamping it is
-     * {@link ConfigService}'s job, because only the service knows which publication this is.
+     * <p>Kept as an overload for the reason the shorter forms are: a caller which has nothing to say about
+     * bosses should not have to construct a configuration it does not care about. Like the menu, command
+     * and input defaults these are a complete working set, so a test that ignores them is validating
+     * against real ceilings rather than against zeroes.
      *
      * @param physics     the loaded {@code physics.yml}
      * @param gait        the loaded {@code gait.yml}
@@ -718,6 +890,93 @@ public final class ConfigMapper {
             @NotNull CommandSettings command,
             @NotNull InputSettings input
     ) {
+        return map(physics, gait, render, simulation, diagnostics, ai, vehicle, menu, view, binding,
+                command, input, new BossConfig());
+    }
+
+    /**
+     * Validates the loaded configurations and builds the snapshot they describe, taking the declared
+     * defaults for {@code animation.yml}.
+     *
+     * <p>Kept as an overload for the reason the shorter forms are, and this one defaults a file whose
+     * declared values are complete and working: an animation loaded against them is loaded against real
+     * ceilings rather than against zeroes, so a test that ignores this file is not testing a degenerate
+     * loader.
+     *
+     * @param physics     the loaded {@code physics.yml}
+     * @param gait        the loaded {@code gait.yml}
+     * @param render      the loaded {@code render.yml}
+     * @param simulation  the loaded {@code simulation.yml}
+     * @param diagnostics the loaded {@code diagnostics.yml}
+     * @param ai          the loaded {@code ai.yml}
+     * @param vehicle     the loaded {@code vehicle.yml}
+     * @param menu        the loaded {@code menu.yml}
+     * @param view        the loaded {@code view.yml}
+     * @param binding     the loaded {@code binding.yml}
+     * @param command     the loaded {@code command.yml}
+     * @param input       the loaded {@code input.yml}
+     * @param boss        the loaded {@code boss.yml}
+     * @return the snapshot, or the diagnostics explaining why there is none
+     */
+    @Contract(value = "_, _, _, _, _, _, _, _, _, _, _, _, _ -> new", pure = true)
+    public static @NotNull Result map(
+            @NotNull PhysicsSettings physics,
+            @NotNull GaitSettings gait,
+            @NotNull RenderSettings render,
+            @NotNull SimulationSettings simulation,
+            @NotNull DiagnosticsSettings diagnostics,
+            @NotNull AiSettings ai,
+            @NotNull VehicleSettings vehicle,
+            @NotNull MenuSettings menu,
+            @NotNull ViewSettings view,
+            @NotNull BindingSettings binding,
+            @NotNull CommandSettings command,
+            @NotNull InputSettings input,
+            @NotNull BossSettings boss
+    ) {
+        return map(physics, gait, render, simulation, diagnostics, ai, vehicle, menu, view, binding,
+                command, input, boss, new AnimationConfig());
+    }
+
+    /**
+     * Validates every loaded configuration and builds the snapshot they describe.
+     *
+     * <p>The snapshot comes back at revision {@link ConfigSnapshot#UNPUBLISHED}; stamping it is
+     * {@link ConfigService}'s job, because only the service knows which publication this is.
+     *
+     * @param physics     the loaded {@code physics.yml}
+     * @param gait        the loaded {@code gait.yml}
+     * @param render      the loaded {@code render.yml}
+     * @param simulation  the loaded {@code simulation.yml}
+     * @param diagnostics the loaded {@code diagnostics.yml}
+     * @param ai          the loaded {@code ai.yml}
+     * @param vehicle     the loaded {@code vehicle.yml}
+     * @param menu        the loaded {@code menu.yml}
+     * @param view        the loaded {@code view.yml}
+     * @param binding     the loaded {@code binding.yml}
+     * @param command     the loaded {@code command.yml}
+     * @param input       the loaded {@code input.yml}
+     * @param boss        the loaded {@code boss.yml}
+     * @param animation   the loaded {@code animation.yml}
+     * @return the snapshot, or the diagnostics explaining why there is none
+     */
+    @Contract(value = "_, _, _, _, _, _, _, _, _, _, _, _, _, _ -> new", pure = true)
+    public static @NotNull Result map(
+            @NotNull PhysicsSettings physics,
+            @NotNull GaitSettings gait,
+            @NotNull RenderSettings render,
+            @NotNull SimulationSettings simulation,
+            @NotNull DiagnosticsSettings diagnostics,
+            @NotNull AiSettings ai,
+            @NotNull VehicleSettings vehicle,
+            @NotNull MenuSettings menu,
+            @NotNull ViewSettings view,
+            @NotNull BindingSettings binding,
+            @NotNull CommandSettings command,
+            @NotNull InputSettings input,
+            @NotNull BossSettings boss,
+            @NotNull AnimationSettings animation
+    ) {
         final ConfigChecks checks = new ConfigChecks();
 
         checkPhysics(physics, checks);
@@ -733,7 +992,9 @@ public final class ConfigMapper {
         checkBinding(binding, checks);
         checkCommand(command, checks);
         checkInput(input, checks);
-        checkAcrossFiles(physics, render, simulation, vehicle, checks);
+        checkBoss(boss, checks);
+        checkAnimation(animation, checks);
+        checkAcrossFiles(physics, render, simulation, vehicle, boss, view, checks);
 
         if (!checks.isEmpty() || severity == null || ownership == null) {
             return new Result(null, checks.toList());
@@ -767,7 +1028,10 @@ public final class ConfigMapper {
                 bindingSettings(binding),
                 commandSettings(command),
                 clipSettings(gait),
-                inputSettings(input)
+                inputSettings(input),
+                bossSettings(boss),
+                animationBounds(animation),
+                animationOptions(animation)
         );
         return new Result(snapshot, List.of());
     }
@@ -1174,8 +1438,56 @@ public final class ConfigMapper {
                     + maxTicks + ", but is " + minTicks);
         }
 
+        checks.inRange(file, "viewerEmissionHz", render.viewerEmissionHz(),
+                1, EmissionCadence.CLIENT_TICK_HZ);
+        checkViewerRateCoherence(render.viewerEmissionHz(), render.emissionHz(), checks);
+
         checks.above(file, "boneDirtyEpsilonRadians", render.boneDirtyEpsilonRadians(), 0F, 0.1F);
         checks.inRange(file, "boneNamesInMessage", render.boneNamesInMessage(), 1, 4_096);
+    }
+
+    /**
+     * Checks that the pose rate and the per-viewer rate can produce a cadence at all.
+     *
+     * <p>{@link #checkRateCoherence} one level down and for the identical reason, against a different
+     * pair of keys: a per-viewer pass happens <em>inside</em> a pose emission, so its interval is
+     * counted in pose emissions rather than in loop steps. A per-viewer rate above the pose rate would
+     * promise updates on steps where no pose was computed, and one that does not divide cleanly makes
+     * the per-viewer interval alternate between two lengths while its interpolation window — sized once,
+     * from the rate — matches only one of them, so a tracked head would ease for part of every second
+     * interval and then sit still.
+     *
+     * <p>Checked here rather than left to {@code EmissionCadence}'s own constructor for the reason the
+     * pose pair is: publishing a snapshot the render layer cannot build a cadence from would turn a
+     * diagnostic naming two keys into an exception thrown inside an emission, after the reload had been
+     * reported as applied.
+     *
+     * @param viewerHz   the configured per-viewer rate
+     * @param emissionHz the configured pose emission rate
+     * @param checks     the accumulator receiving the complaints
+     */
+    private static void checkViewerRateCoherence(
+            int viewerHz,
+            int emissionHz,
+            @NotNull ConfigChecks checks
+    ) {
+        if (viewerHz < 1 || emissionHz < 1) {
+            // Already rejected on its own key; a derived complaint would only add noise.
+            return;
+        }
+        if (emissionHz < viewerHz) {
+            checks.reject(ConfigFile.RENDER, "viewerEmissionHz", "must not exceed emissionHz, which is "
+                    + emissionHz + ", but is " + viewerHz + ": a per-viewer update is staged inside a"
+                    + " pose emission, so a faster rate would promise packets on steps where no pose"
+                    + " was computed");
+            return;
+        }
+        if (emissionHz % viewerHz != 0) {
+            checks.reject(ConfigFile.RENDER, "viewerEmissionHz", "must divide emissionHz, which is "
+                    + emissionHz + ", but " + emissionHz + " / " + viewerHz + " leaves a remainder: the"
+                    + " interval between two per-viewer updates would alternate between two lengths and"
+                    + " the interpolation window can only match one of them");
+        }
     }
 
     /**
@@ -1370,8 +1682,23 @@ public final class ConfigMapper {
         // refuse even a profile that declares no boost.
         final float maxBoost = checks.inRange(file, "maxBoostMultiplier",
                 vehicle.maxBoostMultiplier(), 1F, MAX_VEHICLE_BOOST_MULTIPLIER);
+        // One for the same reason the boost floor is one. The real constraint on a drift turn is the
+        // product check VehicleProfile performs against maxTurnRateDegreesPerTick, which no key here
+        // can stand in for; this only catches a misplaced decimal point.
+        checks.inRange(file, "maxDriftTurnMultiplier", vehicle.maxDriftTurnMultiplier(),
+                1F, MAX_VEHICLE_DRIFT_TURN_MULTIPLIER);
+        // A fraction, and both ends are legal for opposite reasons: zero says the operator has no
+        // opinion, and one forbids speed-sensitive steering outright. Above one there is nothing to
+        // demand, because a profile's authority can only ever lower its own rate, so such a ceiling
+        // would refuse every profile ever written.
+        checks.inRange(file, "minTurnAuthorityAtTopSpeed", vehicle.minTurnAuthorityAtTopSpeed(),
+                0F, 1F);
+
+        final float maxHeatSpeed = checkMotor(vehicle, checks);
+        checkHud(vehicle, checks);
 
         checkTerrain(vehicle, checks);
+        final float maxSink = checkFlight(vehicle, checks);
 
         final int controlPeriod = checks.inRange(file, "controlPeriodTicks",
                 vehicle.controlPeriodTicks(), 1, MAX_CONTROL_PERIOD_TICKS);
@@ -1392,13 +1719,141 @@ public final class ConfigMapper {
 
         checks.atMost(file, "controlPeriodTicks", controlPeriod, file, "maxStepTicks", maxStepTicks);
 
-        if (!Float.isNaN(maxSpeed) && !Float.isNaN(maxBoost) && !Float.isNaN(maxLocalStep)
-                && maxSpeed * maxBoost > maxLocalStep) {
-            checks.reject(file, "maxBoostMultiplier", "times maxSpeedBlocksPerTick is "
-                    + (maxSpeed * maxBoost) + " blocks per tick, which exceeds maxLocalStepBlocks, set to "
-                    + maxLocalStep + ": a vehicle at full speed would pay a scheduled teleport every"
-                    + " tick. Lower the boost, lower the speed, or raise maxLocalStepBlocks.");
+        // The heat factor is part of this product, and leaving it out is a silent per-tick scheduled
+        // teleport at top heat. The figure that matters is the fastest single step this server will ever
+        // see, which is a hot boosted vehicle at its top speed — not the cold boosted one this check was
+        // written against before a furnace existed.
+        if (!Float.isNaN(maxSpeed) && !Float.isNaN(maxBoost) && !Float.isNaN(maxHeatSpeed)
+                && !Float.isNaN(maxLocalStep)
+                && maxSpeed * maxBoost * maxHeatSpeed > maxLocalStep) {
+            checks.reject(file, "maxBoostMultiplier", "times maxSpeedBlocksPerTick times"
+                    + " heat.maxSpeedMultiplier is " + (maxSpeed * maxBoost * maxHeatSpeed)
+                    + " blocks per tick, which exceeds maxLocalStepBlocks, set to "
+                    + maxLocalStep + ": a hot vehicle at full speed would pay a scheduled teleport every"
+                    + " tick. Lower the boost, lower the speed, lower the heat multiplier, or raise"
+                    + " maxLocalStepBlocks.");
         }
+        // The same product plus the stall sink, which is the whole of the flight half's cross-file
+        // arithmetic and the one place an aircraft can cost more than its own declared speeds. Every other
+        // part of a flying step is a PROJECTION of the airspeed — cos across the ground, sin upward — so
+        // its magnitude is the airspeed and the product above already bounds it; a sink is added on top of
+        // that, so it is checked on top of that. A recovering aircraft is the reachable worst case: it has
+        // the speed a dive bought it and a sink that has not finished blending out.
+        //
+        // Reported against the sink rather than against the speed, for maxBoostMultiplier's own reason one
+        // branch above — an operator who raised a speed ceiling meant it — and with the remedy named,
+        // because a server that flies nothing takes the term out of the product by setting one key to zero.
+        if (!Float.isNaN(maxSpeed) && !Float.isNaN(maxBoost) && !Float.isNaN(maxHeatSpeed)
+                && !Float.isNaN(maxLocalStep) && !Float.isNaN(maxSink)
+                && maxSpeed * maxBoost * maxHeatSpeed + maxSink > maxLocalStep) {
+            checks.reject(file, "flight.maxStallSinkBlocksPerTick", "added to maxSpeedBlocksPerTick"
+                    + " times maxBoostMultiplier times heat.maxSpeedMultiplier is "
+                    + (maxSpeed * maxBoost * maxHeatSpeed + maxSink)
+                    + " blocks per tick, which exceeds maxLocalStepBlocks, set to " + maxLocalStep
+                    + ": an aircraft recovering from a stall at full speed would pay a scheduled teleport,"
+                    + " which is the path that drops the vertical outright and would stop the recovery"
+                    + " dead. Lower the sink, lower the speed, raise maxLocalStepBlocks — or, if nothing"
+                    + " on this server flies, set flight.maxStallSinkBlocksPerTick to 0 and the term"
+                    + " leaves this product entirely.");
+        }
+    }
+
+    /**
+     * Checks the four {@code flight.max*} ceilings of {@code vehicle.yml}.
+     *
+     * <h2>Four range checks and no pairs, which is what makes this the shortest check in the file</h2>
+     * Every other group here has an inherited default to check each ceiling against — {@code physics.yml}'s
+     * profile defaults, {@code vehicle.yml}'s own {@code terrain.<kind>*} half — and the flight half
+     * deliberately has none: flight is a regime a plugin opts into rather than a coefficient a kind
+     * inherits, so there is no {@code flight.flyerPitchRate} for a ceiling to be narrower than. See
+     * {@link VehicleSettings#flightMaxPitchRateDegreesPerTick()}.
+     *
+     * <p>Zero is legal on all four and together they are {@code VehicleBounds.NO_FLIGHT}, which is a server
+     * saying "nothing here flies" — the statement every configuration written before the flight layer made,
+     * and the one the api turns into a refusal naming the key. The upper figures are input sanity and
+     * nothing reads them to decide how an aircraft moves: the two angle rates share
+     * {@link #MAX_BEARING_DEGREES} with {@code maxTurnRateDegreesPerTick} because they are the same
+     * quantity on another axis, and the two blocks-per-tick figures share
+     * {@link #MAX_VEHICLE_SPEED_BLOCKS_PER_TICK} with the speeds for the same reason.
+     *
+     * @param vehicle the loaded configuration
+     * @param checks  the accumulator receiving the complaints
+     * @return the validated stall-sink ceiling, which {@link #checkVehicle} needs for its one product
+     */
+    private static float checkFlight(
+            @NotNull VehicleSettings vehicle,
+            @NotNull ConfigChecks checks
+    ) {
+        final ConfigFile file = ConfigFile.VEHICLE;
+
+        checks.inRange(file, "flight.maxPitchRateDegreesPerTick",
+                vehicle.flightMaxPitchRateDegreesPerTick(), 0F, MAX_BEARING_DEGREES);
+        checks.inRange(file, "flight.maxRollRateDegreesPerTick",
+                vehicle.flightMaxRollRateDegreesPerTick(), 0F, MAX_BEARING_DEGREES);
+        checks.inRange(file, "flight.maxSpeedCouplingBlocksPerTickSquared",
+                vehicle.flightMaxSpeedCouplingBlocksPerTickSquared(), 0F,
+                MAX_VEHICLE_SPEED_BLOCKS_PER_TICK);
+        return checks.inRange(file, "flight.maxStallSinkBlocksPerTick",
+                vehicle.flightMaxStallSinkBlocksPerTick(), 0F, MAX_VEHICLE_SPEED_BLOCKS_PER_TICK);
+    }
+
+    /**
+     * Checks the two heat ceilings of {@code vehicle.yml}.
+     *
+     * <p>Separate from {@link #checkVehicle} because it is its own subject and because its first value is
+     * needed by two <em>products</em> rather than on its own — the local one at the end of
+     * {@link #checkVehicle} and the cross-file one in {@link #checkVehicleAgainstDriverBounds} — which is
+     * why it is returned rather than merely checked.
+     *
+     * <p>Two keys and deliberately no more. The heat a motor response carries is a fraction clamped into
+     * the unit range by the api, so no rate however absurd can teleport a vehicle, NaN anything or cost
+     * one extra packet; a boost impulse is clamped by the same range, so every value above one is
+     * identical to one; and a burst duration and a cooldown are a balance statement about one vehicle,
+     * exactly as the drift's own minimum speed is. Each refusal is a proof rather than an omission, and
+     * the file says so where an operator will read it.
+     *
+     * @param vehicle the loaded configuration
+     * @param checks  the accumulator receiving the complaints
+     * @return the heat speed ceiling, unclamped, or {@code NaN} if it was rejected
+     */
+    private static float checkMotor(@NotNull VehicleSettings vehicle, @NotNull ConfigChecks checks) {
+        final ConfigFile file = ConfigFile.VEHICLE;
+        // One rather than zero for both, by the same argument the boost floor uses: these bound
+        // multipliers, so the identity is the floor, and a ceiling below it would refuse every profile
+        // including one that declares no motor at all.
+        final float maxHeatSpeed = checks.inRange(file, "heat.maxSpeedMultiplier",
+                vehicle.heatMaxSpeedMultiplier(), 1F, MAX_VEHICLE_HEAT_SPEED_MULTIPLIER);
+        checks.inRange(file, "heat.maxTorqueMultiplier", vehicle.heatMaxTorqueMultiplier(),
+                1F, MAX_VEHICLE_HEAT_TORQUE_MULTIPLIER);
+        return maxHeatSpeed;
+    }
+
+    /**
+     * Checks the four rider-HUD keys of {@code vehicle.yml}.
+     *
+     * <p>Every one of them is about cost rather than behaviour, which is what makes them the operator's:
+     * the engine performs the send, so the engine owns the packet. What a HUD <em>says</em> is the
+     * consumer's own published template and is validated where it is mounted.
+     *
+     * <p>Note that the send rate is checked as a range and then applied as a <em>clamp</em> rather than a
+     * refusal — a consumer asking for more is not wrong, it is expensive. The range here only catches a
+     * file whose own ceiling is a misplaced decimal point.
+     *
+     * @param vehicle the loaded configuration
+     * @param checks  the accumulator receiving the complaints
+     */
+    private static void checkHud(@NotNull VehicleSettings vehicle, @NotNull ConfigChecks checks) {
+        final ConfigFile file = ConfigFile.VEHICLE;
+        checks.above(file, "hud.maxSendsPerSecond", vehicle.hudMaxSendsPerSecond(),
+                0F, MAX_VEHICLE_HUD_SENDS_PER_SECOND);
+        // One rather than zero: a width ceiling of zero would not bound a line, it would drop every
+        // contribution on the server. The switch is how a HUD is turned off.
+        checks.inRange(file, "hud.maxLineWidth", vehicle.hudMaxLineWidth(),
+                1, MAX_VEHICLE_HUD_LINE_WIDTH);
+        // Zero IS legal here and is not the same as off: it refuses third-party contributions while a
+        // consumer's own template keeps working, which is a configuration an operator might well want.
+        checks.inRange(file, "hud.maxElements", vehicle.hudMaxElements(),
+                0, MAX_VEHICLE_HUD_ELEMENTS);
     }
 
     /**
@@ -1492,14 +1947,18 @@ public final class ConfigMapper {
                 vehicle.terrainMaxStepDurationTicks(), 1, MAX_WINDOW_TICKS);
         final float minBlend = checks.above(file, "terrain.minAngleBlendPerTick",
                 vehicle.terrainMinAngleBlendPerTick(), 0F, 1F);
+        // One rather than an input-sanity figure, because the api refuses an efficiency above one by
+        // name: a ceiling above it would be a permission no profile could ever use.
+        final float maxLaunch = checks.inRange(file, "terrain.maxLaunchEfficiency",
+                vehicle.terrainMaxLaunchEfficiency(), 0F, 1F);
 
         checkTerrainDefaults(vehicle, maxBank, maxSlope, maxAccelerationPitch, maxStepHeight,
-                maxStepDuration, minBlend, checks);
+                maxStepDuration, minBlend, maxLaunch, checks);
         checkTerrainSampling(vehicle, checks);
     }
 
     /**
-     * Checks the five keys that decide how often a vehicle reads the ground.
+     * Checks the six keys that decide how often a vehicle reads the ground, and how far.
      *
      * <p>A different subject from the angles above: these are about cost, not about behaviour. Two of the
      * bounds are worth more than a range check and are the reason this is its own method.
@@ -1538,6 +1997,12 @@ public final class ConfigMapper {
                 vehicle.terrainSampleMaxAgeTicks(), 1, MAX_TERRAIN_SAMPLE_AGE_TICKS);
         checks.atMost(file, "terrain.sampleMinIntervalTicks", (float) interval,
                 file, "terrain.sampleMaxAgeTicks", (float) maxAge);
+        // One column is the floor because it is the grid unit: a probe that asks about no column ahead
+        // reads the ground under the vehicle and learns nothing from it.
+        checks.inRange(file, "terrain.maxProbeColumnsAhead",
+                vehicle.terrainMaxProbeColumnsAhead(),
+                pandastic.studio.models.internal.vehicle.TerrainSampling.NEAREST_COLUMN_ONLY,
+                MAX_TERRAIN_PROBE_COLUMNS);
     }
 
     /**
@@ -1566,6 +2031,7 @@ public final class ConfigMapper {
      * @param maxStepHeight        the validated step ceiling
      * @param maxStepDuration      the validated climb duration ceiling
      * @param minBlend             the validated blend floor
+     * @param maxLaunch            the validated launch ceiling
      * @param checks               the accumulator receiving the complaints
      */
     private static void checkTerrainDefaults(
@@ -1576,6 +2042,7 @@ public final class ConfigMapper {
             float maxStepHeight,
             int maxStepDuration,
             float minBlend,
+            float maxLaunch,
             @NotNull ConfigChecks checks
     ) {
         final ConfigFile file = ConfigFile.VEHICLE;
@@ -1594,6 +2061,11 @@ public final class ConfigMapper {
                 vehicle.defaultGroundStepDurationTicks(), 1, MAX_WINDOW_TICKS);
         final float groundBlend = checks.above(file, "terrain.groundAngleBlendPerTick",
                 vehicle.defaultGroundAngleBlendPerTick(), 0F, 1F);
+        // Zero is the identity and the shipped value, so this range check exists for the operator who
+        // turns the feature on: the api refuses anything outside [0, 1] by name, and a complaint naming
+        // the key an operator edited is better than one naming a vehicle they have never heard of.
+        final float groundLaunch = checks.inRange(file, "terrain.groundLaunchEfficiency",
+                vehicle.defaultGroundLaunchEfficiency(), 0F, 1F);
 
         final float flyerBank = checks.inRange(file, "terrain.flyerBankDegrees",
                 vehicle.defaultFlyerBankDegrees(), 0F, MAX_TERRAIN_ANGLE_DEGREES);
@@ -1639,6 +2111,10 @@ public final class ConfigMapper {
 
         checkTerrainCeiling(checks, "terrain.groundStepHeightBlocks", groundStepHeight,
                 "terrain.maxStepHeightBlocks", maxStepHeight);
+        // Both keys named, because an operator who forbade jumping on this server did so deliberately and
+        // the figure that is wrong relative to the other is then the default.
+        checkTerrainCeiling(checks, "terrain.groundLaunchEfficiency", groundLaunch,
+                "terrain.maxLaunchEfficiency", maxLaunch);
         if (groundStepDuration > maxStepDuration) {
             checks.reject(file, "terrain.groundStepDurationTicks",
                     "must not exceed terrain.maxStepDurationTicks, which is " + maxStepDuration
@@ -2305,7 +2781,6 @@ public final class ConfigMapper {
                 command.statusHealthGapEmissionMetrics());
         checks.optionalText(file, "status.health.gapRigDiagnostics",
                 command.statusHealthGapRigDiagnostics());
-        checks.optionalText(file, "status.health.gapViewCulling", command.statusHealthGapViewCulling());
 
         checks.optionalText(file, "status.statistics.title", command.statusStatisticsTitle());
         checks.optionalText(file, "status.statistics.metricCell", command.statusStatisticsMetricCell());
@@ -2354,7 +2829,7 @@ public final class ConfigMapper {
      *
      * <p>Every bound here is an input-sanity ceiling rather than a derived limit: nothing in the input
      * layer reads them to decide how a gesture is judged, they only catch a misplaced decimal point.
-     * The one genuine floor is that none of the four windows may be zero — a zero double-tap window can
+     * The one genuine floor is that none of the windows may be zero — a zero double-tap window can
      * never match and a zero repeat interval dispatches on every publication, so zero is a different
      * behaviour rather than a weaker setting, and the value type refuses it too.
      *
@@ -2375,8 +2850,6 @@ public final class ConfigMapper {
                 1, MAX_INPUT_WINDOW_MILLIS);
         checks.inRange(file, "repeatIntervalMillis", input.repeatIntervalMillis(),
                 1, MAX_INPUT_WINDOW_MILLIS);
-        checks.inRange(file, "staleAfterMillis", input.staleAfterMillis(),
-                1, MAX_INPUT_WINDOW_MILLIS);
         checks.inRange(file, "actionPulseVisibilityMillis", input.actionPulseVisibilityMillis(),
                 1, MAX_INPUT_WINDOW_MILLIS);
 
@@ -2387,12 +2860,185 @@ public final class ConfigMapper {
     }
 
     /**
-     * Checks the invariants that span two files.
+     * Checks {@code boss.yml}, every key on its own and the three relationships inside the file.
+     *
+     * <p>The three in-file relationships are the ones no single key's own range could catch:
+     *
+     * <ul>
+     *   <li><strong>Check C.</strong> {@code minHitCooldownTicks ≤ defaultHitCooldownTicks ≤
+     *       maxHitCooldownTicks} — the {@code minSensorPeriodTicks}/{@code maxSensorPeriodTicks} precedent,
+     *       plus the default being <em>inside</em> its own pair, which {@code ai.yml} has no equivalent of
+     *       because it has no default. Without it a boss that states no cooldown is refused by the very
+     *       bounds that supplied its value, which reads as a bug in this plugin rather than in the
+     *       file.</li>
+     *   <li><strong>Check B.</strong> {@code maxTelegraphTicks + maxRecoveryTicks ≤
+     *       maxAttackCooldownTicks}. If the wind-up plus the recovery exceed the cooldown, the cooldown is
+     *       never the binding constraint and the configured number is not the number in force.</li>
+     *   <li><strong>Check E.</strong> {@code minPlayerHealthExponent ≤ maxPlayerHealthExponent} —
+     *       {@code AiBounds}' own "a set of bounds that cannot admit any plan at all" check, which here
+     *       would leave no legal roster exponent and refuse every boss with a message about the boss.</li>
+     * </ul>
+     *
+     * <p>The remaining two of the five live in {@link #checkAcrossFiles}, because they span files.
+     *
+     * @param boss   the loaded configuration
+     * @param checks the accumulator receiving the complaints
+     */
+    private static void checkBoss(@NotNull BossSettings boss, @NotNull ConfigChecks checks) {
+        final ConfigFile file = ConfigFile.BOSS;
+
+        checks.above(file, "maxBasePool", boss.maxBasePool(), 0.0D, MAX_BOSS_POOL);
+        checks.inRange(file, "maxLevel", boss.maxLevel(), 1, 10_000);
+        checks.inRange(file, "maxLevelHealthGrowth", boss.maxLevelHealthGrowth(), 0.0D,
+                COEFFICIENT_CEILING);
+        checks.inRange(file, "maxPlayerHealthGrowth", boss.maxPlayerHealthGrowth(), 0.0D,
+                COEFFICIENT_CEILING);
+
+        // Check E, and the floor's own reason: at 0 the roster factor is a constant and below 0 it inverts,
+        // so a bigger party would get a smaller boss. The floor key is where that is enforced; this pair is
+        // where a configuration that leaves no legal exponent at all is caught.
+        final double minExponent = checks.inRange(file, "minPlayerHealthExponent",
+                boss.minPlayerHealthExponent(), 0.0D, COEFFICIENT_CEILING);
+        final double maxExponent = checks.inRange(file, "maxPlayerHealthExponent",
+                boss.maxPlayerHealthExponent(), 0.0D, COEFFICIENT_CEILING);
+        if (!Double.isNaN(minExponent) && !Double.isNaN(maxExponent) && minExponent > maxExponent) {
+            checks.reject(file, "minPlayerHealthExponent", "is " + minExponent + ", which exceeds"
+                    + " maxPlayerHealthExponent, set to " + maxExponent + ": that leaves no legal roster"
+                    + " exponent at all, so every boss would be refused with a message about the boss"
+                    + " rather than about this file.");
+        }
+
+        checks.above(file, "maxArenaRadiusBlocks", boss.maxArenaRadiusBlocks(), 0.0D,
+                MAX_ARENA_RADIUS_BLOCKS);
+        checks.inRange(file, "rosterGraceTicks", boss.rosterGraceTicks(), 0, 20 * 60 * 10);
+
+        // Check C. The default has to be inside its own pair, or a boss that states no cooldown is refused
+        // by the bounds this same file supplied.
+        final int minCooldown = checks.inRange(file, "minHitCooldownTicks",
+                boss.minHitCooldownTicks(), 0, 20 * 60);
+        final int maxCooldown = checks.inRange(file, "maxHitCooldownTicks",
+                boss.maxHitCooldownTicks(), 0, 20 * 60);
+        final int defaultCooldown = checks.inRange(file, "defaultHitCooldownTicks",
+                boss.defaultHitCooldownTicks(), 0, 20 * 60);
+        if (minCooldown > maxCooldown) {
+            checks.reject(file, "minHitCooldownTicks", "is " + minCooldown + ", which exceeds"
+                    + " maxHitCooldownTicks, set to " + maxCooldown + ": that leaves no legal per-attacker"
+                    + " cooldown at all.");
+        } else if (defaultCooldown < minCooldown || defaultCooldown > maxCooldown) {
+            checks.reject(file, "defaultHitCooldownTicks", "is " + defaultCooldown + ", outside the ["
+                    + minCooldown + ", " + maxCooldown + "] that minHitCooldownTicks and"
+                    + " maxHitCooldownTicks describe: a boss that states no cooldown of its own would be"
+                    + " refused by the very bounds this file gave it.");
+        }
+
+        checks.inRange(file, "maxVanillaToBossDamage", boss.maxVanillaToBossDamage(), 1.0D,
+                COEFFICIENT_CEILING);
+        checks.inRange(file, "maxRecoveryVulnerability", boss.maxRecoveryVulnerability(), 1.0D,
+                COEFFICIENT_CEILING);
+
+        checks.inRange(file, "maxPhases", boss.maxPhases(), 1, 256);
+        checks.inRange(file, "maxAttacksPerPhase", boss.maxAttacksPerPhase(), 1, 256);
+        final int minAttackCooldown = checks.inRange(file, "minAttackCooldownTicks",
+                boss.minAttackCooldownTicks(), 0, 20 * 60 * 60);
+        final int maxAttackCooldown = checks.inRange(file, "maxAttackCooldownTicks",
+                boss.maxAttackCooldownTicks(), 0, 20 * 60 * 60);
+        if (minAttackCooldown > maxAttackCooldown) {
+            checks.reject(file, "minAttackCooldownTicks", "is " + minAttackCooldown + ", which exceeds"
+                    + " maxAttackCooldownTicks, set to " + maxAttackCooldown + ": that leaves no legal"
+                    + " attack cooldown at all.");
+        }
+        final int maxTelegraph = checks.inRange(file, "maxTelegraphTicks",
+                boss.maxTelegraphTicks(), 0, 20 * 60 * 10);
+        final int maxRecovery = checks.inRange(file, "maxRecoveryTicks",
+                boss.maxRecoveryTicks(), 0, 20 * 60 * 10);
+
+        // Check B. Reported with the sum spelled out rather than through the plain two-value check, because
+        // the number that is too large belongs to no key on its own.
+        final long busiest = (long) maxTelegraph + maxRecovery;
+        if (busiest > maxAttackCooldown) {
+            checks.reject(file, "maxTelegraphTicks", "plus maxRecoveryTicks is " + busiest
+                    + " ticks, which exceeds maxAttackCooldownTicks, set to " + maxAttackCooldown
+                    + ": a boss is busy for the whole wind-up and the whole recovery, so the cooldown"
+                    + " would never be the binding constraint and the configured cooldown would not be"
+                    + " the number in force. Lower the telegraph, lower the recovery, or raise the"
+                    + " cooldown ceiling.");
+        }
+
+        checks.inRange(file, "maxAttackPoolFractionCost", boss.maxAttackPoolFractionCost(), 0.0D, 1.0D);
+        checks.inRange(file, "stepPeriodTicks", boss.stepPeriodTicks(), 1, 20 * 60);
+
+        checks.inRange(file, "maxLiveModelledProjectilesPerBoss",
+                boss.maxLiveModelledProjectilesPerBoss(), 0, 1_024);
+        checks.inRange(file, "maxLiveVanillaProjectilesPerBoss",
+                boss.maxLiveVanillaProjectilesPerBoss(), 0, 1_024);
+        checks.inRange(file, "maxProjectileLifetimeTicks", boss.maxProjectileLifetimeTicks(), 1,
+                20 * 60 * 10);
+        checks.inRange(file, "maxLiveSummonsPerBoss", boss.maxLiveSummonsPerBoss(), 0, 1_024);
+        checks.inRange(file, "maxSummonSpreadBlocks", boss.maxSummonSpreadBlocks(), 0.0D,
+                MAX_ARENA_RADIUS_BLOCKS);
+        checks.inRange(file, "summonSpawnBudgetPerStep", boss.summonSpawnBudgetPerStep(), 1, 1_024);
+
+        checks.inRange(file, "faultLogIntervalSeconds", boss.faultLogIntervalSeconds(), 0F,
+                MAX_DURATION_SECONDS);
+        checks.inRange(file, "faultsBeforeDisable", boss.faultsBeforeDisable(), 1, 1_000);
+    }
+
+    /**
+     * Checks {@code animation.yml}, every key on its own and nothing across files.
+     *
+     * <h2>Why there is no cross-file check here, which is a decision rather than an omission</h2>
+     * The obvious candidate is {@code maxBoneStateTransitionsPerSecond} against {@code render.yml}'s
+     * {@code emissionHz}, since the default's derivation is that eight sits under ten. It is deliberately
+     * <strong>not</strong> an invariant: the two rates do not measure the same thing — one is a per-model
+     * metadata update and the other is a packet per dirty bone — so the comparison justifies the default's
+     * magnitude without bounding anything. Making it a refusal would mean an operator who lowered
+     * {@code emissionHz} to save bandwidth got {@code animation.yml} refused at them for a file they had not
+     * touched, which is the shape of complaint {@code checkViewerRateCoherence} exists to produce only where
+     * something would genuinely break.
+     *
+     * <p>Note also the two ramps: the pair being longer than an animation's own duration is a real problem,
+     * and it is checked <em>per animation by the loader</em> rather than here, because the duration is the
+     * file's and these two are only the default a file inherits.
+     *
+     * @param animation the loaded configuration
+     * @param checks    the accumulator receiving the complaints
+     */
+    private static void checkAnimation(
+            @NotNull AnimationSettings animation,
+            @NotNull ConfigChecks checks
+    ) {
+        final ConfigFile file = ConfigFile.ANIMATION;
+
+        checks.inRange(file, "blendInTicks", animation.blendInTicks(), 0, MAX_BLEND_TICKS);
+        checks.inRange(file, "blendOutTicks", animation.blendOutTicks(), 0, MAX_BLEND_TICKS);
+
+        checks.inRange(file, "maxTracksPerAnimation", animation.maxTracksPerAnimation(), 1,
+                MAX_ANIMATION_ELEMENTS);
+        checks.inRange(file, "maxKeyframesPerChannel", animation.maxKeyframesPerChannel(), 1,
+                MAX_ANIMATION_ELEMENTS);
+        checks.inRange(file, "maxConcurrentAnimations", animation.maxConcurrentAnimations(), 1,
+                MAX_CONCURRENT_ANIMATIONS);
+        // Zero is legal and is the honest way to forbid the stepped channels server-wide; see the key.
+        checks.inRange(file, "maxBoneStateTransitionsPerSecond",
+                animation.maxBoneStateTransitionsPerSecond(), 0,
+                MAX_BONE_STATE_TRANSITIONS_PER_SECOND);
+    }
+
+    /**
+     * Checks the invariants that span two files, and the one that spans a platform fact.
+     *
+     * <p>The odd one out is {@link #checkLaunchAgainstUnsafeVelocity}, whose four keys are all in
+     * {@code vehicle.yml} and whose ceiling is the server's own. It lives here rather than in
+     * {@link #checkTerrain} because what makes it hard to find is the same thing: it is a
+     * <em>product</em> of keys from two unrelated halves of a file, so no single key's own range check
+     * could ever catch it, which is exactly the property every other check in this method has.
      *
      * @param physics    the loaded {@code physics.yml}
      * @param render     the loaded {@code render.yml}
      * @param simulation the loaded {@code simulation.yml}
      * @param vehicle    the loaded {@code vehicle.yml}
+     * @param boss       the loaded {@code boss.yml}
+     * @param view       the loaded {@code view.yml}
      * @param checks     the accumulator receiving the complaints
      */
     private static void checkAcrossFiles(
@@ -2400,9 +3046,14 @@ public final class ConfigMapper {
             @NotNull RenderSettings render,
             @NotNull SimulationSettings simulation,
             @NotNull VehicleSettings vehicle,
+            @NotNull BossSettings boss,
+            @NotNull ViewSettings view,
             @NotNull ConfigChecks checks
     ) {
         checkVehicleAgainstDriverBounds(vehicle, simulation, checks);
+        checkLaunchAgainstUnsafeVelocity(vehicle, checks);
+        checkOneHitCannotKillAnyBoss(boss, checks);
+        checkGraceWindowContainsARosterSample(boss, view, checks);
 
         // A rig the solver has declared settled must be a rig the renderer declares silent. With the
         // thresholds the other way round, the last few substeps of float noise stay above the
@@ -2411,6 +3062,99 @@ public final class ConfigMapper {
                 ConfigFile.RENDER, "boneDirtyEpsilonRadians", render.boneDirtyEpsilonRadians());
 
         checkRateCoherence(render.emissionHz(), simulation.loopRateHz(), checks);
+    }
+
+    /**
+     * Cross-file check <strong>A</strong>: that no single swing can kill any boss this file admits.
+     *
+     * <p>{@code maxVanillaToBossDamage × maxRecoveryVulnerability × PLAUSIBLE_PLAYER_HIT ≤ maxBasePool}.
+     * The two ceilings are both multipliers on the <em>same</em> figure — the conversion is applied to the
+     * platform's damage and the recovery vulnerability multiplies the conversion — so the thing that is too
+     * large belongs to no key on its own, which is exactly the property that makes a product check the only
+     * one that can catch it.
+     *
+     * <p>At the shipped defaults it is {@code 1000 × 4 × 20 = 80 000} against {@code 1e9}, which uses 0.008%
+     * of the headroom. What it catches is an operator who raised the conversion ceiling by three orders of
+     * magnitude for one fast boss and left the pool ceiling where it was, after which every boss on the
+     * server dies to one critical hit and the symptom is a bossfight that ends before the dialog closes.
+     *
+     * <p><strong>The comparison is against the base-pool ceiling and that is the conservative side.</strong>
+     * A boss's total is its base times a level factor and a roster factor, both of which are at least one, so
+     * {@code poolFor(...) >= basePool} always and a hit that cannot spend the largest base this file admits
+     * cannot spend any total either. The key was called {@code maxTotalPool} when this check was written and
+     * the sentence above read as a comparison against the largest pool rather than the smallest, which was
+     * the wrong reading of a check that happened to be right.
+     *
+     * <p>Note which keys this is <em>not</em> about: the pool a particular boss has is the consumer's
+     * {@code basePool}, bounded by {@code maxBasePool} on its own, and the growth factors are checked
+     * individually. This check is about the two conversion ceilings and nothing else.
+     *
+     * @param boss   the loaded {@code boss.yml}
+     * @param checks the accumulator receiving the complaints
+     */
+    private static void checkOneHitCannotKillAnyBoss(
+            @NotNull BossSettings boss,
+            @NotNull ConfigChecks checks
+    ) {
+        final double conversion = boss.maxVanillaToBossDamage();
+        final double vulnerability = boss.maxRecoveryVulnerability();
+        final double pool = boss.maxBasePool();
+        if (Double.isNaN(conversion) || Double.isNaN(vulnerability) || Double.isNaN(pool)
+                || conversion < 1.0D || vulnerability < 1.0D || pool <= 0.0D) {
+            // Every one of these is already rejected on its own key; a derived complaint would add noise.
+            return;
+        }
+        final double worst = conversion * vulnerability * PLAUSIBLE_PLAYER_HIT;
+        if (worst > pool) {
+            checks.reject(ConfigFile.BOSS, "maxVanillaToBossDamage", "times maxRecoveryVulnerability"
+                    + " times a plausible " + PLAUSIBLE_PLAYER_HIT + "-point player hit is " + worst
+                    + " pool points, which exceeds maxBasePool, set to " + pool + ": one critical hit"
+                    + " from a netherite axe could spend the whole pool of any boss this file admits, so"
+                    + " the fight would end before anybody saw it. Lower the conversion ceiling, lower the"
+                    + " recovery vulnerability, or raise maxBasePool.");
+        }
+    }
+
+    /**
+     * Cross-file check <strong>D</strong>: that the grace window contains at least one roster sample.
+     *
+     * <h2>The one whose absence would have been silent</h2>
+     * The window exists so the pool can be decided from the <em>high-water</em> roster count rather than
+     * from whoever happened to be standing there at the instant the fight started. That count is read off
+     * the per-viewer position index, which is refreshed every {@code sampleIntervalTicks} by one task per
+     * player on that player's own thread. So a window shorter than one sampling interval contains no new
+     * reading at all: the pool is decided from the count at engagement, the high-water tracking is
+     * arithmetic over one number, and {@code rosterGraceTicks} is a key that is configured, documented and
+     * read by nothing.
+     *
+     * <p>That is precisely the shape this project keeps finding — {@code staleAfterMillis},
+     * {@code useDefaultActivity}, {@code driftAngleBlendPerTick} — and it is cheap to check once. The
+     * complaint names both keys because the operator edited one of them and the fix might be in either.
+     *
+     * @param boss   the loaded {@code boss.yml}
+     * @param view   the loaded {@code view.yml}
+     * @param checks the accumulator receiving the complaints
+     */
+    private static void checkGraceWindowContainsARosterSample(
+            @NotNull BossSettings boss,
+            @NotNull ViewSettings view,
+            @NotNull ConfigChecks checks
+    ) {
+        final int grace = boss.rosterGraceTicks();
+        final int sample = view.sampleIntervalTicks();
+        if (grace < 0 || sample < 1) {
+            // Both already rejected on their own keys.
+            return;
+        }
+        if (grace < sample) {
+            checks.reject(ConfigFile.BOSS, "rosterGraceTicks", "is " + grace + " tick(s), which is"
+                    + " shorter than sampleIntervalTicks in view.yml, set to " + sample + ": the arena"
+                    + " roster is read from the per-viewer position index and that index is only"
+                    + " refreshed every " + sample + " tick(s), so the window would contain no new"
+                    + " reading at all. The pool would then be decided entirely from the count at the"
+                    + " instant the fight started and this key would be read by nothing. Raise"
+                    + " rosterGraceTicks, or lower sampleIntervalTicks.");
+        }
     }
 
     /**
@@ -2438,23 +3182,133 @@ public final class ConfigMapper {
     ) {
         final float maxSpeed = vehicle.maxSpeedBlocksPerTick();
         final float maxBoost = vehicle.maxBoostMultiplier();
+        final float maxHeatSpeed = vehicle.heatMaxSpeedMultiplier();
         final float maxStep = simulation.maxStepBlocks();
-        if (Float.isNaN(maxSpeed) || Float.isNaN(maxBoost) || Float.isNaN(maxStep)) {
+        if (Float.isNaN(maxSpeed) || Float.isNaN(maxBoost) || Float.isNaN(maxHeatSpeed)
+                || Float.isNaN(maxStep)) {
             // Already rejected on its own key; a derived complaint would only add noise.
             return;
         }
-        final float boosted = maxSpeed * maxBoost;
-        if (boosted > maxStep) {
+        // The heat factor belongs in this product, and it is the tighter of the two checks: this is why
+        // heat.maxSpeedMultiplier ships at 1.15 rather than something rounder. maxStepBlocks is 1.5 and
+        // the other two factors already consume exactly 1.25, so the hard ceiling on the third is 1.2 and
+        // one part in a thousand above it refuses the shipped default configuration outright. 1.2 itself
+        // passes only because 1.25f * 1.2f ties and round-to-even returns exactly 1.5; a default relying
+        // on that would be one float bit away from a plugin that will not start.
+        final float hottest = maxSpeed * maxBoost * maxHeatSpeed;
+        if (hottest > maxStep) {
             // Reported with the product spelled out rather than through the plain two-value check,
-            // because the number that is too large belongs to neither key on its own and an operator
+            // because the number that is too large belongs to no key on its own and an operator
             // reading "maxSpeedBlocksPerTick is 1.25" when the file says 0.5 would stop trusting the
             // diagnostics.
-            checks.reject(ConfigFile.VEHICLE, "maxSpeedBlocksPerTick", "times maxBoostMultiplier is "
-                    + boosted + " blocks per tick, which exceeds maxStepBlocks in simulation.yml, set to "
+            checks.reject(ConfigFile.VEHICLE, "maxSpeedBlocksPerTick", "times maxBoostMultiplier times"
+                    + " heat.maxSpeedMultiplier is "
+                    + hottest + " blocks per tick, which exceeds maxStepBlocks in simulation.yml, set to "
                     + maxStep + ": the pose pipeline would discard a full-speed vehicle's movement as a"
                     + " teleport, so its gait would freeze exactly when it is going fastest. Lower the"
-                    + " speed, lower the boost, or raise maxStepBlocks.");
+                    + " speed, lower the boost, lower the heat multiplier, or raise maxStepBlocks.");
         }
+    }
+
+    /**
+     * Checks that the largest launch this file admits is one the platform will accept without complaining.
+     *
+     * <h2>Why this is the only new bound a launch owes, which is four proofs rather than four omissions</h2>
+     * A launch is {@code efficiency × speed × sinθ} with the efficiency at most one and {@code sinθ} at
+     * most {@code 0.7071}, so it is always <em>below the speed the vehicle already had</em> — and that
+     * speed is a product this file already checks against {@code simulation.yml}'s {@code maxStepBlocks}.
+     * So: the launch is never a component of a {@code VehicleMove}, which leaves
+     * {@code maxLocalStepBlocks} untouched; {@code DriverBounds.maxStepBlocks} is documented as a
+     * <em>horizontal</em> translation and the pose pipeline's teleport filter is axis-split, which leaves
+     * {@code checkVehicleAgainstDriverBounds} untouched; {@code maxVerticalStepBlocks} already tolerates
+     * the platform's own terminal velocity for every falling entity on the server; and no per-step
+     * quantity here scales with the step, which leaves {@code maxStepTicks} untouched.
+     *
+     * <p>What <em>is</em> left is the platform's own opinion of a velocity, and that is a different
+     * threshold measured on a different thing: {@link #MAX_SAFE_VELOCITY_BLOCKS_PER_TICK}. At the shipped
+     * defaults the product is about {@code 1.0} and at the live server's own figures about {@code 1.7},
+     * both comfortably inside it — so this check exists for the operator who raises three keys at once
+     * and would otherwise buy a stored exception per jump with nothing naming the combination.
+     *
+     * <h2>It asks the published method, so {@code sin 45°} is a literal nowhere</h2>
+     * The product is computed by {@link #worstLaunchBlocksPerTick(float, float, float, float)}, which
+     * builds a {@link TerrainResponse} carrying the operator's own ceiling and asks it
+     * {@code launchSpeedBlocksPerTick(hottest, MAX_GRADE)} — the same call the solver makes. A check that
+     * recomputed the trigonometry could compute it differently from the layer that performs the launch,
+     * which is the hazard {@code VehicleProfile.turnRateDegreesPerTick} exists to prevent, applied to a
+     * validator.
+     *
+     * @param vehicle the loaded {@code vehicle.yml}
+     * @param checks  the accumulator receiving the complaints
+     */
+    private static void checkLaunchAgainstUnsafeVelocity(
+            @NotNull VehicleSettings vehicle,
+            @NotNull ConfigChecks checks
+    ) {
+        final float maxLaunch = vehicle.terrainMaxLaunchEfficiency();
+        final float maxSpeed = vehicle.maxSpeedBlocksPerTick();
+        final float maxBoost = vehicle.maxBoostMultiplier();
+        final float maxHeatSpeed = vehicle.heatMaxSpeedMultiplier();
+        if (Float.isNaN(maxLaunch) || maxLaunch < 0F || maxLaunch > 1F
+                || Float.isNaN(maxSpeed) || Float.isNaN(maxBoost) || Float.isNaN(maxHeatSpeed)) {
+            // Every one of these is already rejected on its own key, and the efficiency has to be inside
+            // the api's own range before a response can be built to ask: a derived complaint would add
+            // noise, and building the response anyway would throw out of the validator.
+            return;
+        }
+        final float worst = worstLaunchBlocksPerTick(maxLaunch, maxSpeed, maxBoost, maxHeatSpeed);
+        if (worst > MAX_SAFE_VELOCITY_BLOCKS_PER_TICK) {
+            checks.reject(ConfigFile.VEHICLE, "terrain.maxLaunchEfficiency", "times the sine of the"
+                    + " steepest grade a block grid expresses times maxSpeedBlocksPerTick times"
+                    + " maxBoostMultiplier times heat.maxSpeedMultiplier is " + worst
+                    + " blocks per tick, which exceeds the " + MAX_SAFE_VELOCITY_BLOCKS_PER_TICK
+                    + " the platform accepts in a velocity component: CraftEntity.setVelocity stores an"
+                    + " exception into CraftServer.excessiveVelEx for anything larger, so every jump on"
+                    + " this server would buy one. Lower the launch efficiency, the speed, the boost or"
+                    + " the heat multiplier.");
+        }
+    }
+
+    /**
+     * The largest launch a {@code vehicle.yml} permits, in blocks per tick <em>upward</em>.
+     *
+     * <h2>One definition, two readers</h2>
+     * {@link #checkLaunchAgainstUnsafeVelocity} refuses a figure above
+     * {@link #MAX_SAFE_VELOCITY_BLOCKS_PER_TICK}, and {@code ModelRuntime.start()} prints the figure that
+     * passed — the line an operator checks against before believing anything else about this layer. A
+     * second copy of the arithmetic would let the complaint and the enable line describe different
+     * servers, and the line whose whole purpose is to be checked against would be the one that was
+     * wrong. This is {@code VehicleProfile.turnRateDegreesPerTick}'s discipline — a quantity two sites
+     * must not disagree about has one home — applied to a validator and a report.
+     *
+     * <h2>{@code sin 45°} is a literal nowhere</h2>
+     * The trigonometry is {@link TerrainResponse#launchSpeedBlocksPerTick(float, float)}'s, asked at
+     * {@link TerrainResponse#MAX_GRADE} — the steepest grade a block grid expresses between two adjacent
+     * columns, and the same call {@code TerrainSolver.climb} makes on the step a ramp runs out. Every
+     * other component of the response built here is an identity: no lean, no pitch, no step, the snapping
+     * blend a response with no angles already has, and no drift. The only thing it is for is the one
+     * method.
+     *
+     * @param maxLaunchEfficiency    {@code terrain.maxLaunchEfficiency}, which must already be finite and
+     *                               in {@code [0, 1]} — {@link TerrainResponse} refuses anything else,
+     *                               which is why both callers reach this only past that key's own check
+     * @param maxSpeedBlocksPerTick  {@code maxSpeedBlocksPerTick}
+     * @param maxBoostMultiplier     {@code maxBoostMultiplier}
+     * @param maxHeatSpeedMultiplier {@code heat.maxSpeedMultiplier}
+     * @return the upward velocity the fastest, most boosted, hottest vehicle this file admits may be
+     *         handed when the surface it was climbing ends
+     */
+    public static float worstLaunchBlocksPerTick(
+            float maxLaunchEfficiency,
+            float maxSpeedBlocksPerTick,
+            float maxBoostMultiplier,
+            float maxHeatSpeedMultiplier
+    ) {
+        final TerrainResponse atTheCeiling = new TerrainResponse(
+                0F, 0F, 0F, 0F, 1, 1F, 0F, 1F, 0F, 0, maxLaunchEfficiency, 1F);
+        return atTheCeiling.launchSpeedBlocksPerTick(
+                maxSpeedBlocksPerTick * maxBoostMultiplier * maxHeatSpeedMultiplier,
+                TerrainResponse.MAX_GRADE);
     }
 
     /**
@@ -2703,7 +3557,8 @@ public final class ConfigMapper {
                 render.jitterTolerance(),
                 render.boneDirtyEpsilonRadians(),
                 render.boneNamesInMessage(),
-                ownership);
+                ownership,
+                render.viewerEmissionHz());
     }
 
     /**
@@ -2789,6 +3644,92 @@ public final class ConfigMapper {
      * @param ai the loaded configuration
      * @return the bounds
      */
+    /**
+     * The boss layer's own bundle: the api bounds and this plugin's operating values, together.
+     *
+     * <p>Nested rather than sitting beside each other in the snapshot, unlike every other bounds in this
+     * project, and the reason is the read pattern: a boss step and a boss hit each read the ceilings and the
+     * operating values in one breath, so two components would be two volatile reads for one decision. The
+     * ticks are widened to {@code long} here because that is the precision the api speaks in — a tick count
+     * compared against a world's own {@code getFullTime()} has to be a {@code long} or it wraps after about
+     * three and a half years of uptime.
+     *
+     * @param boss the loaded configuration
+     * @return the bundle
+     */
+    private static @NotNull pandastic.studio.models.internal.boss.BossSettings bossSettings(
+            @NotNull BossSettings boss
+    ) {
+        return new pandastic.studio.models.internal.boss.BossSettings(
+                new BossBounds(
+                        boss.maxBasePool(),
+                        boss.maxLevel(),
+                        boss.maxLevelHealthGrowth(),
+                        boss.maxPlayerHealthGrowth(),
+                        boss.minPlayerHealthExponent(),
+                        boss.maxPlayerHealthExponent(),
+                        boss.maxArenaRadiusBlocks(),
+                        boss.minHitCooldownTicks(),
+                        boss.maxHitCooldownTicks(),
+                        boss.defaultHitCooldownTicks(),
+                        boss.maxVanillaToBossDamage(),
+                        boss.maxRecoveryVulnerability(),
+                        boss.maxPhases(),
+                        boss.maxAttacksPerPhase(),
+                        boss.minAttackCooldownTicks(),
+                        boss.maxAttackCooldownTicks(),
+                        boss.maxTelegraphTicks(),
+                        boss.maxRecoveryTicks(),
+                        boss.maxAttackPoolFractionCost(),
+                        boss.maxLiveModelledProjectilesPerBoss(),
+                        boss.maxLiveVanillaProjectilesPerBoss(),
+                        boss.maxProjectileLifetimeTicks(),
+                        boss.maxLiveSummonsPerBoss(),
+                        boss.maxSummonSpreadBlocks()),
+                boss.rosterGraceTicks(),
+                boss.stepPeriodTicks(),
+                boss.summonSpawnBudgetPerStep(),
+                // Widened to double before the multiply, for the reason every other interval in this class
+                // is: a float second count times a billion lands in a range where consecutive floats are
+                // hundreds of nanoseconds apart.
+                (long) ((double) boss.faultLogIntervalSeconds() * 1_000_000_000.0D),
+                boss.faultsBeforeDisable());
+    }
+
+    /**
+     * The ceilings an animation file is loaded within.
+     *
+     * <p>Beside {@link #animationOptions} rather than containing it, which is {@code physics.yml}'s own
+     * arrangement and deliberately not {@code boss.yml}'s: the bounds are handed to the loader for one
+     * bounded read, the rest is read by the stage once per step, so the two halves have two consumers.
+     *
+     * @param animation the loaded configuration
+     * @return the bounds
+     */
+    private static @NotNull PoseAnimationBounds animationBounds(
+            @NotNull AnimationSettings animation
+    ) {
+        return new PoseAnimationBounds(
+                animation.maxTracksPerAnimation(),
+                animation.maxKeyframesPerChannel(),
+                animation.maxConcurrentAnimations(),
+                animation.maxBoneStateTransitionsPerSecond());
+    }
+
+    /**
+     * The values of {@code animation.yml} that no api type carries.
+     *
+     * @param animation the loaded configuration
+     * @return the options
+     */
+    private static @NotNull ConfigSnapshot.AnimationOptions animationOptions(
+            @NotNull AnimationSettings animation
+    ) {
+        return new ConfigSnapshot.AnimationOptions(
+                animation.blendInTicks(),
+                animation.blendOutTicks());
+    }
+
     private static @NotNull AiBounds aiBounds(@NotNull AiSettings ai) {
         return new AiBounds(
                 ai.maxActivities(),
@@ -2832,7 +3773,47 @@ public final class ConfigMapper {
                 vehicle.maxAccelerationBlocksPerTickSquared(),
                 vehicle.maxTurnRateDegreesPerTick(),
                 vehicle.maxBoostMultiplier(),
-                terrainBounds(vehicle));
+                vehicle.maxDriftTurnMultiplier(),
+                vehicle.minTurnAuthorityAtTopSpeed(),
+                terrainBounds(vehicle),
+                motorBounds(vehicle),
+                flightBounds(vehicle));
+    }
+
+    /**
+     * How briskly anything on this server may be flown.
+     *
+     * <p>The operator's half of the flight negotiation, exactly as {@link #terrainBounds} is of the angles
+     * and {@link #motorBounds} is of the furnace. Nested inside {@link VehicleBounds} for the reason those
+     * two are: the snapshot stores the bounds whole, so this object's identity is stable for as long as
+     * the configuration behind it is and the vehicle layer's settings source hands it through.
+     *
+     * @param vehicle the validated configuration
+     * @return the flight ceilings
+     */
+    private static @NotNull FlightBounds flightBounds(@NotNull VehicleSettings vehicle) {
+        return new FlightBounds(
+                vehicle.flightMaxPitchRateDegreesPerTick(),
+                vehicle.flightMaxRollRateDegreesPerTick(),
+                vehicle.flightMaxSpeedCouplingBlocksPerTickSquared(),
+                vehicle.flightMaxStallSinkBlocksPerTick());
+    }
+
+    /**
+     * How much a full furnace may multiply, on this server.
+     *
+     * <p>The operator's half of the motor negotiation, exactly as {@link #terrainBounds} is of the
+     * angles. Nested inside {@link VehicleBounds} rather than handed about separately, which is what gets
+     * it identity stability for free: it is built once per reload, stored whole inside the bounds the
+     * snapshot carries, and handed through by the vehicle layer's settings source.
+     *
+     * @param vehicle the validated configuration
+     * @return the motor ceilings
+     */
+    private static @NotNull MotorBounds motorBounds(@NotNull VehicleSettings vehicle) {
+        return new MotorBounds(
+                vehicle.heatMaxSpeedMultiplier(),
+                vehicle.heatMaxTorqueMultiplier());
     }
 
     /**
@@ -2852,7 +3833,8 @@ public final class ConfigMapper {
                 vehicle.terrainMaxAccelerationPitchDegrees(),
                 vehicle.terrainMaxStepHeightBlocks(),
                 vehicle.terrainMaxStepDurationTicks(),
-                vehicle.terrainMinAngleBlendPerTick());
+                vehicle.terrainMinAngleBlendPerTick(),
+                vehicle.terrainMaxLaunchEfficiency());
     }
 
     /**
@@ -2871,7 +3853,32 @@ public final class ConfigMapper {
                 vehicle.restSpeedBlocksPerTick(),
                 seatSettings(vehicle),
                 terrainDefaults(vehicle),
-                terrainSampling(vehicle));
+                terrainSampling(vehicle),
+                // Straight through: a switch has nothing to validate and no bound to fall outside
+                // of, which is why it is read here and not given a check of its own.
+                vehicle.boardOnRightClick(),
+                hudSettings(vehicle));
+    }
+
+    /**
+     * What the operator permits a vehicle's rider HUD to cost.
+     *
+     * <p>Assembled here rather than in the vehicle layer's settings source for the reason
+     * {@link #seatSettings} and {@link #terrainSampling} are: the snapshot stores the object whole, so
+     * the source hands it through and its identity is stable for as long as the configuration behind it
+     * is. A source that rebuilt it per read would hand a fresh object to every step.
+     *
+     * @param vehicle the validated configuration
+     * @return the HUD cost rules
+     */
+    private static @NotNull pandastic.studio.models.internal.vehicle.HudSettings hudSettings(
+            @NotNull VehicleSettings vehicle
+    ) {
+        return new pandastic.studio.models.internal.vehicle.HudSettings(
+                vehicle.hudEnabled(),
+                vehicle.hudMaxSendsPerSecond(),
+                vehicle.hudMaxLineWidth(),
+                vehicle.hudMaxElements());
     }
 
     /**
@@ -2893,6 +3900,7 @@ public final class ConfigMapper {
                 vehicle.terrainSampleTurnDeadbandDegrees(),
                 vehicle.terrainSampleMinIntervalTicks(),
                 vehicle.terrainSampleMaxAgeTicks(),
+                vehicle.terrainMaxProbeColumnsAhead(),
                 vehicle.terrainSampleOnlyWhenSeen());
     }
 
@@ -2912,6 +3920,25 @@ public final class ConfigMapper {
      * climb shorter than the tick it is applied in — with no height to climb, one tick is the structural
      * minimum and means nothing more than "no climb".
      *
+     * <h2>And why none of the four drifts, which is why there are no sixteen more keys</h2>
+     * Every response below is built through {@code TerrainResponse}'s six-argument form, whose drift half
+     * is the pass-through identity: no drift lean, no overshoot, no flip waypoint, and a drift blend equal
+     * to the ordinary one. That is deliberate and it is not a gap. These are what a vehicle whose
+     * <em>plugin says nothing about terrain</em> inherits, and drifting is a per-vehicle decision — a
+     * racing sled drifts, the cart carrying the sled's fuel does not, and both are {@code GROUND}. A
+     * server-wide "every ground vehicle drifts" default would turn the jump key into the drift control
+     * for every consumer on the server at once, including ones that already bind it. The operator's half
+     * of drifting is the one ceiling, {@code maxDriftTurnMultiplier}, which is the thing an operator can
+     * actually judge.
+     *
+     * <h2>The ground response is the one built through the canonical form, and only for the launch</h2>
+     * Its last two arguments are {@code terrain.groundLaunchEfficiency} and, as the run-up rate,
+     * {@code terrain.groundAngleBlendPerTick} — the same pass-through the twelve-argument form's own
+     * compatibility constructor supplies, written out here because it is a <em>configured</em> value
+     * rather than a literal and an operator can see which key it came from. The other three kinds keep
+     * the six-argument form: they have no surface to leave, so a launch efficiency on any of them would
+     * be a term nothing reads.
+     *
      * @param vehicle the validated configuration
      * @return the per-kind defaults
      */
@@ -2924,6 +3951,15 @@ public final class ConfigMapper {
                         0F,
                         vehicle.defaultGroundStepHeightBlocks(),
                         vehicle.defaultGroundStepDurationTicks(),
+                        vehicle.defaultGroundAngleBlendPerTick(),
+                        // The drift half, as the six-argument form's own pass-through identity: no drift
+                        // lean, no overshoot, no waypoint, and a drift blend equal to the ordinary one.
+                        // See the note above for why there are no sixteen drift keys.
+                        0F,
+                        vehicle.defaultGroundAngleBlendPerTick(),
+                        0F,
+                        0,
+                        vehicle.defaultGroundLaunchEfficiency(),
                         vehicle.defaultGroundAngleBlendPerTick()),
                 new TerrainResponse(
                         vehicle.defaultFlyerBankDegrees(),
@@ -3189,8 +4225,7 @@ public final class ConfigMapper {
                 InputTuning.ofMillis(
                         input.doubleTapWindowMillis(),
                         input.holdThresholdMillis(),
-                        input.repeatIntervalMillis(),
-                        input.staleAfterMillis()),
+                        input.repeatIntervalMillis()),
                 input.packetSourceEnabled(),
                 input.actionCaptureEnabled(),
                 input.actionPulseVisibilityMillis() * InputTuning.NANOS_PER_MILLISECOND,
@@ -3269,8 +4304,7 @@ public final class ConfigMapper {
                         command.statusHealthSummary(),
                         command.statusHealthGapLine(),
                         command.statusHealthGapEmissionMetrics(),
-                        command.statusHealthGapRigDiagnostics(),
-                        command.statusHealthGapViewCulling()),
+                        command.statusHealthGapRigDiagnostics()),
                 new StatusSettings.Statistics(
                         command.statusStatisticsTitle(),
                         command.statusStatisticsMetricCell(),

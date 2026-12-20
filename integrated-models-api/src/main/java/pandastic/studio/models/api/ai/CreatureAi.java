@@ -57,6 +57,20 @@ import java.util.concurrent.CompletableFuture;
  * {@link #supports(Mob)} and are refused as vehicle roots. See
  * {@link pandastic.studio.models.api.vehicle.AiPilot} for the whole intersection.
  *
+ * <h2>Driving a plan at all: use the engine's driver, not one of your own</h2>
+ * A behaviour decides and publishes; something else applies the decision. That something else is
+ * {@link AiController#driveIntent()}, and it is the engine's. Every consumer was previously told to write
+ * the loop itself — a repeating task on the creature's scheduler reading {@code controller.intent()} and
+ * calling {@code Mob#lookAt} and the pathfinder — and this is the supported replacement for it. Nothing
+ * starts it, so a consumer that keeps its own loop is unchanged; what is not permitted is <strong>both</strong>,
+ * because two writers of one rotation with no rule for which wins is undetectable from here.
+ *
+ * <p>Against the creature behind a {@code pandastic.studio.models.api.boss.Boss} it is not a preference:
+ * <strong>do not run your own intent driver against a boss's creature.</strong> A pause works by making the
+ * creature unaware, and the platform's own {@code Entity#lookAt} writes the rotation directly and never
+ * touches the look control — so a paused boss driven by a consumer's own driver keeps turning, and the pause
+ * is not a pause. {@link AiController} carries the argument in full.
+ *
  * <h2>Everything tunable comes from configuration</h2>
  * {@link #getBounds()} reads the live {@code ai.yml}. Take the bounds from here when building a plan,
  * rather than keeping a set: a reload replaces them, and a plan validated against a stale set is a plan

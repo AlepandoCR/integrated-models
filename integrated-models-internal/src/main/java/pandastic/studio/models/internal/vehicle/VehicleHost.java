@@ -56,6 +56,29 @@ public interface VehicleHost {
     boolean isAlive();
 
     /**
+     * Which world the root entity is in, if this host has one.
+     *
+     * <h2>Why a host has to be able to answer this</h2>
+     * Because {@link #teleport} cannot change worlds. It applies the destination inside the world the
+     * root is already in, so a caller handing it coordinates meant for another world gets those
+     * coordinates <em>here</em> — a vehicle that silently appears somewhere nobody asked for rather than
+     * an operation that reports it could not be done. The one caller that takes an absolute destination
+     * from outside this layer,
+     * {@link pandastic.studio.models.api.vehicle.Vehicle#relocate(org.bukkit.Location, boolean)}, refuses
+     * such a destination, and this is what it asks.
+     *
+     * <p>One read of one final identity on the world object rather than on the entity, so it is cheap and
+     * carries no region rule of its own; it is nevertheless only asked on the owning thread, because the
+     * world an entity is in is a property of the entity.
+     *
+     * @return the world's identity, or {@code null} from a host with no world at all — a substitute host
+     *         in a test, which makes no claim and therefore refuses no destination
+     */
+    default @Nullable UUID worldId() {
+        return null;
+    }
+
+    /**
      * Whether the calling thread is the one allowed to read and mutate the root entity.
      *
      * <p>The guard on this layer's own entry points. The platform will not guard them, so an entry point
@@ -65,10 +88,15 @@ public interface VehicleHost {
     boolean isOwnedByCurrentThread();
 
     /**
-     * Fills {@code sample} with the root entity's current position and heading.
+     * Fills {@code sample} with the root entity's current position, heading and ground state.
      *
      * <p><strong>Owning thread only</strong> — in practice from the body of a task {@link #repeat}
      * dispatched. Everything about the value is undefined otherwise.
+     *
+     * <p>The ground state is filled unconditionally and by every host, which is what makes
+     * {@link pandastic.studio.models.api.vehicle.Vehicle#isAirborne()} correct for every profile — it is
+     * deliberately not routed through the terrain sample, which a profile with no terrain response never
+     * takes. See {@link VehicleSample#onGround()} for the one point in a step at which it is honest.
      *
      * @param sample a buffer the caller owns and reuses; untouched if this returns {@code false}
      * @return {@code false} if the root entity no longer exists, in which case the vehicle driving it
@@ -78,7 +106,7 @@ public interface VehicleHost {
     boolean readInto(@NotNull VehicleSample sample);
 
     /**
-     * Fills {@code sample} with what the root entity is standing on and what is one block ahead of it.
+     * Fills {@code sample} with what the root entity is standing on and what is ahead of it.
      *
      * <h2>Why this is on the entity seam and not a world one</h2>
      * Because the thread rule is the same rule. A block read is legal only on the region that owns the
@@ -92,14 +120,29 @@ public interface VehicleHost {
      * region boundary is a chunk boundary and a vehicle crosses them for a living. Folia neither stops
      * that read nor reports it.
      *
-     * <p>So the probe is <strong>clamped to the owning region</strong>: the column ahead is read only
-     * when the calling region owns it and it is loaded, and otherwise
-     * {@link TerrainSample#isAheadKnown()} comes back false for that one step. The alternative — asking
-     * the neighbouring region and using its answer on a later step — was rejected: the answer would
-     * arrive for a column the vehicle has already driven into, it would need a second writer into state
-     * the control step reads, and the moment it is most wrong is exactly the moment it is needed, a
-     * vehicle crossing a boundary at speed. A refused sample costs one step of a vehicle not noticing a
-     * step up. A stale one costs a vehicle climbing a block that is no longer there.
+     * <p>So the probe is <strong>clamped to the owning region</strong>: a column ahead is read only when
+     * the calling region owns it and it is loaded, and the walk outward stops at the first column that
+     * fails either test. The alternative — asking the neighbouring region and using its answer on a
+     * later step — was rejected: the answer would arrive for a column the vehicle has already driven
+     * into, it would need a second writer into state the control step reads, and the moment it is most
+     * wrong is exactly the moment it is needed, a vehicle crossing a boundary at speed.
+     *
+     * <h2>What a refusal costs, which was stated too cheaply here and was a live defect</h2>
+     * This paragraph used to say that a refused sample "costs one step of a vehicle not noticing a step
+     * up", and that is only true if the refusal lasts one step. On Folia the region boundaries follow the
+     * players, so a refusal lasts as long as a boundary sits near a vehicle — and for all of it
+     * {@link TerrainSample#rise()} was exactly zero, so the vehicle silently stopped stepping onto blocks
+     * while steering and accelerating perfectly, with nothing logged. See {@link TerrainAheadMemory},
+     * which has the report it was diagnosed from.
+     *
+     * <p>A host may therefore answer the column ahead from <strong>its own last readable reading</strong>
+     * rather than reporting none, and say so through {@link TerrainSample#isAheadCarried()}. That is not
+     * the rejected deferred answer: nothing is asked of another region and nothing is written by another
+     * thread — it is this host's own earlier reading, bounded by the geometry that makes it still about
+     * ground ahead of this vehicle. {@link TerrainSample#isAheadKnown()} is consequently false only when
+     * the nearest column was refused <em>and</em> the host has nothing usable to carry, which is the
+     * honest fallback and is what a host with no memory of its own — including the default below — always
+     * reports.
      *
      * <p><strong>Owning thread only.</strong> Everything about the sample is undefined otherwise.
      *
@@ -109,6 +152,11 @@ public interface VehicleHost {
      * @param reachBlocks how far above and below the vehicle to look for a surface, in blocks. Derived
      *                    by the caller from the profile's own step height, so this seam holds no tuning
      * @param headingDegrees which way "ahead" is, as the server measures yaw
+     * @param runBlocks   how far ahead to look, in blocks. The caller's, derived from the vehicle's speed
+     *                    and the ticks a climb takes — see {@link TerrainSampling#probeRunBlocks} — so
+     *                    this seam holds no tuning for it either. A host walks the columns the run covers
+     *                    and reports the nearest one whose surface differs, with
+     *                    {@link TerrainSample#aheadRunBlocks()} saying which that was
      * @return whether anything at all could be read. {@code false} from a host with no world, which is
      *         the default: a substitute host in a test that is not about terrain has no blocks to offer,
      *         and a vehicle with no terrain answer keeps the attitude it had rather than snapping flat
@@ -116,7 +164,8 @@ public interface VehicleHost {
     default boolean probeTerrain(
             @NotNull TerrainSample sample,
             float reachBlocks,
-            float headingDegrees
+            float headingDegrees,
+            float runBlocks
     ) {
         sample.unavailable();
         return false;
@@ -170,6 +219,122 @@ public interface VehicleHost {
      * @return whether the move was applied at all
      */
     boolean moveLocal(double deltaX, double deltaY, double deltaZ);
+
+    /**
+     * Hands the root entity an upward speed, leaving its horizontal movement alone.
+     *
+     * <h2>A velocity, not a displacement, and that is the whole safety argument</h2>
+     * What this writes is the root's own pending movement, which the platform then integrates with its
+     * own gravity, its own drag and its own collision-aware move — so the arc belongs to the server and
+     * nothing vertical ever becomes a component of a {@code VehicleMove}. The threshold that decides
+     * between an in-place write and a relocation therefore sees exactly what it saw before vehicles could
+     * jump, and a terminal-velocity descent — which at 3.92 blocks a tick would be judged a teleport
+     * against a four-block threshold — is never offered to it.
+     *
+     * <h2>Unlike the in-place move, this cannot be absent</h2>
+     * {@link #moveLocal} needs a Mojang-mapped adapter and is therefore a capability a server may not
+     * have; a velocity is plain Bukkit api and every server has it. It is nevertheless <strong>refused on
+     * a step whose write is a relocation</strong>, including a step that is one only because the host has
+     * no in-place move: the platform's asynchronous teleport hands the entity a zero velocity, so a launch
+     * written across one is discarded. That refusal is the caller's and it is the same permission the rise
+     * takes.
+     *
+     * <h2>The horizontal components are preserved rather than zeroed</h2>
+     * Because this layer is not the only writer of them — a knockback is another — and replacing them
+     * would assert an invariant it does not own.
+     *
+     * <p>And they are <strong>not</strong> spent yet, which is worth being exact about because the
+     * opposite was written here and it contradicts the one platform fact the seam below this one rests
+     * on. A control step runs from the entity scheduler and therefore <em>before</em> the root's own
+     * tick, and {@code handleRelativeFrictionAndCalculateMovement} moves with the delta it finds — so
+     * what stands in the horizontal components when this is called is precisely what the root is about to
+     * be displaced by, exactly as {@link #verticalVelocityBlocksPerTick()} says of the vertical one.
+     * Zeroing them would therefore delete a tick of somebody else's displacement rather than overwrite a
+     * value nothing reads. What makes it cheap rather than merely correct is that a driving vehicle's own
+     * horizontal delta has already decayed to nothing: this layer moves the root by a displacement and
+     * never by a velocity, so the only thing in there is whatever the platform's own friction has left of
+     * the last push the root was given.
+     *
+     * <p><strong>Owning thread only.</strong> {@code false} by default, which is the honest answer for a
+     * host with no entity rather than a conservatism: a substitute cannot launch anything, and a test
+     * fixture journals the call instead.
+     *
+     * @param blocksPerTick the upward speed to write, never negative
+     * @return whether the velocity reached an entity
+     */
+    default boolean launchVertical(double blocksPerTick) {
+        return false;
+    }
+
+    /**
+     * How far the root entity's own physics is about to move it vertically, in blocks.
+     *
+     * <h2>Why a seat has to ask, and why the answer is a pending velocity rather than a position</h2>
+     * Because this layer reads the root <strong>before</strong> the root's own tick and seats riders from
+     * that reading. Folia runs the entity schedulers — which is where a control step is dispatched from —
+     * and only then ticks the entities themselves ({@code MinecraftServer.tickServer}: the scheduler loop
+     * opens at bytecode 286 and {@code executeTick()} is at 353, {@code tickChildren} at 479). So the
+     * position {@link #readInto} reports is the position the root had at the <em>start</em> of this tick,
+     * and the root is about to descend out of it while the carrier a rider is actually sitting on has
+     * gravity switched off and stays exactly where this step put it.
+     *
+     * <p>The gap is therefore not a drift that accumulates; it is a standing offset of exactly one tick
+     * of the root's own vertical movement, in the direction the root is moving: a rider on a vehicle
+     * driven off a cliff <em>floats</em> above the hull by the current fall speed, and a rider on one
+     * thrown upward sinks into it by the climb speed. Measured against the platform's own recurrence
+     * ({@code v ← (v − 0.08) · 0.98}), that is 0.08 blocks on the first airborne tick, 0.59 after a
+     * two-block drop, 0.91 after five blocks, 1.55 after twenty, and 3.92 at terminal velocity.
+     *
+     * <p>What makes a <em>velocity</em> the right answer is the platform's own order:
+     * {@code LivingEntity.travelInAir} calls
+     * {@code handleRelativeFrictionAndCalculateMovement} at bytecode 45, which performs
+     * {@code move(MoverType.SELF, getDeltaMovement())} at <strong>its</strong> bytecode 22–30 — i.e. with
+     * the delta <em>already stored</em> — and only afterwards subtracts gravity (122–128) and writes the
+     * next delta back (260). So the value standing in the root's delta when a control step runs is
+     * precisely the displacement that tick's own move is going to apply, and adding it to a seat target
+     * cancels the lag exactly.
+     *
+     * <h2>What it is not: it is a prediction, and it is wrong once per flight</h2>
+     * The platform's move is collision-aware, so the step a fall is arrested by the ground asks for more
+     * descent than the root achieves, and the carrier lands that much <em>below</em> the hull for exactly
+     * one tick before the next step corrects it. That is deliberate rather than clamped: knowing how far
+     * the root may still fall is a block read, and this layer takes none for a seat. One tick of
+     * undershoot on the landing is the price of every other tick of a flight being exact.
+     *
+     * <p><strong>Owning thread only.</strong> {@code 0.0D} by default, which is the identity: a host with
+     * no entity has no pending movement, and a seat follow handed zero behaves exactly as it did before
+     * this seam existed.
+     *
+     * @return the vertical displacement the root's own next physics tick will apply, in blocks per tick.
+     *         Negative while falling, which is the sign the platform uses
+     */
+    default double verticalVelocityBlocksPerTick() {
+        return 0.0D;
+    }
+
+    /**
+     * Forgets how far the root entity has fallen.
+     *
+     * <h2>Why a vehicle in the air asks for this</h2>
+     * Because the platform's own {@code Entity.move} opens an <strong>eight-block ray cast</strong>
+     * whenever {@code fallDistance != 0} and the resolved displacement reaches one block
+     * ({@code lengthSqr >= 1.0}) — a {@code FALLDAMAGE_RESETTING} clip whose only purpose is to notice a
+     * ladder or a web on the way down. A vehicle on the ground never pays it, because its own landing
+     * resets the distance every tick; a vehicle in the air pays it on every step whose displacement
+     * reaches a block, and the platform's own descending move reaches one at the fifteenth tick of a fall
+     * and is at {@code 15.4} of squared length by terminal velocity. One field write replaces it.
+     *
+     * <p>Be exact about which of the two it replaces, because the ordering decides: the control step
+     * calls this <em>after</em> its own in-place move, so what it removes is the ray on the platform's
+     * own vertical move later in the same tick — the frequent and expensive one. Our own move on the
+     * following step still sees the one tick of distance the platform accumulated in between, so that
+     * ray survives for a vehicle travelling at or above a block a tick.
+     *
+     * <p><strong>Owning thread only.</strong> A no-op by default: a host with no entity has no fall to
+     * forget, and a substitute in a test journals the call instead.
+     */
+    default void clearFallDistance() {
+    }
 
     /**
      * Sets the root entity's heading.

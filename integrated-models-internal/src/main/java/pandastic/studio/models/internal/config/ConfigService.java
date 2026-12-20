@@ -7,6 +7,8 @@ import org.jetbrains.annotations.Nullable;
 import pandastic.studio.core.service.api.config.GeneratedConfig;
 import pandastic.studio.core.service.api.config.io.ConfigFactory;
 import pandastic.studio.core.service.api.config.io.ConfigFolder;
+import pandastic.studio.core.service.api.config.io.ConfigInspection;
+import pandastic.studio.core.service.api.config.io.ConfigInspector;
 import pandastic.studio.core.service.api.config.io.ConfigLoader;
 import pandastic.studio.models.api.ai.AiBounds;
 import pandastic.studio.models.api.locomotion.BindingBounds;
@@ -64,6 +66,58 @@ import java.util.concurrent.atomic.AtomicReference;
  * written against {@code java.util.function.Supplier<PhysicsTuning>} and friends — satisfied by
  * {@code configService::physics} — rather than against this class. Nothing outside this package should
  * need to name {@code ConfigService} except the code that wires the plugin together.
+ *
+ * <h2>A file that already exists never grows a key, and what this class does about it</h2>
+ * <strong>The cause is not here.</strong> A generated configuration's {@code loadOrCreate()} — which is
+ * what {@link ConfigFactory#loadOrCreate(File, Class)} calls — is, verbatim from the code the
+ * annotation processor emits, {@code if (file.exists()) load(); else save();}. So the declared defaults
+ * and their comments are written exactly once, when the file does not exist yet, and {@code load()} is
+ * a sequence of {@code if (yaml.contains(key)) field = yaml.get(key);} — a key the file does not mention
+ * silently keeps the value the constructor put there, which is the compiled default. Nothing in
+ * {@code pandastic-core} re-saves an existing file and nothing anywhere reports the difference.
+ *
+ * <p>The consequence on a server that has been running since before a key was declared: the value is in
+ * force, it is the compiled default, and <em>no file the operator can edit mentions it</em>. That is not
+ * a wrong value — it is a tunable the operator cannot reach, which this project's configuration rule
+ * makes a defect rather than a cosmetic gap. It is also completely invisible: the plugin behaves, the
+ * reload says "applied", and the only evidence is a key absent from a file nobody re-reads.
+ *
+ * <p>Two things are done here, and the order matters:
+ *
+ * <ol>
+ *   <li><strong>Detected and reported, always.</strong> {@link ConfigInspector} — pandastic-core's own,
+ *       and the one part of its configuration layer that already knows how to answer this — is asked
+ *       which declared keys the file on disk does not contain. {@code contains} is exactly the predicate
+ *       the generated {@code load()} uses, so the answer is the same set of keys that fell back. Each
+ *       file with any becomes one {@link ConfigDiagnostic} on {@link ConfigReloadResult#notices()},
+ *       naming the file and every key running on its compiled default.</li>
+ *   <li><strong>Written back, but only into a reload that was applied.</strong> {@code save()} writes
+ *       every declared key with the value now in memory — the file's where the file had one, the
+ *       declared default where it did not — plus the declared comments, so the operator's own values and
+ *       any unknown keys they added survive and the missing keys appear with the documentation they were
+ *       always meant to ship with. A <em>refused</em> reload writes nothing at all: the values that
+ *       failed validation are the operator's own text, and rewriting the file in the same pass that
+ *       rejected it would overwrite the very characters the diagnostic is telling them to go and fix.
+ *       So the notice on a refusal says the keys are missing; on an applied reload it says they were
+ *       added.</li>
+ * </ol>
+ *
+ * <p>Neither half makes this a "half-applied reload" in the sense the all-or-nothing rule forbids: the
+ * only values written are the ones already in force, no snapshot is published that validation did not
+ * pass, and the reload the write happens in is one that succeeded. Note the one cost — a declared
+ * comment is re-written, so an operator's own comment <em>on a declared key</em> is replaced by ours.
+ * Comments on their own keys, and every value, are kept.
+ *
+ * <h2>And the same check backwards, because a key can also outlive its declaration</h2>
+ * The preservation that makes the write-back safe is exactly what lets a <em>removed</em> key sit in an
+ * operator's file for ever: {@code save()} keeps what it does not recognise, so a key an upgrade deleted
+ * stays on disk, keeps the comment the old build generated for it, and is read by nothing. That is the
+ * missing-key defect with the sign reversed — a line in a file the operator can edit that does not
+ * describe the running server — and it happened on the first removal this project made, {@code input.yml}'s
+ * {@code staleAfterMillis}. So the inspection is asked both questions and {@link #describeUnknown} reports
+ * the second, on an applied reload and a refused one alike. Nothing is deleted: an operator's own key and
+ * a retired one are indistinguishable from here, and silently rewriting somebody's file is the one thing
+ * this class will not do to resolve an ambiguity.
  */
 public final class ConfigService {
 
@@ -255,6 +309,48 @@ public final class ConfigService {
     }
 
     /**
+     * What the boss layer reads for one step and for one hit. Shaped to satisfy
+     * {@code BossSettingsSource}.
+     *
+     * <p>Written in full for the same deliberate shadow the other six carry. Allocation-free, because the
+     * snapshot holds the assembled value — which matters here for the same reason it matters for the input
+     * layer: a hit arrives inside the server's own damage routine, on a region thread, and a settings source
+     * that allocated per call would put that allocation inside every swing landed on a boss.
+     *
+     * <p>It carries the api bounds <em>inside</em> it rather than beside it, so
+     * {@code BossBinder.getBounds()} and a step's own ceilings come from one read. See
+     * {@code ConfigMapper.bossSettings} for why.
+     */
+    public @NotNull pandastic.studio.models.internal.boss.BossSettings boss() {
+        return snapshot().boss();
+    }
+
+    /**
+     * What one read of one animation file is performed against.
+     *
+     * <p>Assembled rather than stored whole, which is the <em>opposite</em> of the six carried-whole
+     * components above and is correct for the same reason they are carried: the shape a consumer wants is
+     * the shape the consumer reads. The two halves live in two components because they have two consumers —
+     * the bounds are the loader's and the blend defaults are too, while the epsilon is the emission path's
+     * — so this method is the one place that puts the loader's two together.
+     *
+     * <p><strong>It allocates, and that is admissible here where it would not be for the view or input
+     * seams.</strong> A load is a bounded operation: one object per file per reload, against a sampler that
+     * runs per model per tick. Nothing compares this value by identity, and nothing may start to without
+     * memoising it against the snapshot first — see {@code CLAUDE.md} on the identity hazard, which is the
+     * one thing in this project that has cost a release.
+     *
+     * @return the loader's settings, built from the live snapshot
+     */
+    public @NotNull pandastic.studio.models.internal.animation.AnimationLoadSettings animation() {
+        final ConfigSnapshot live = snapshot();
+        return new pandastic.studio.models.internal.animation.AnimationLoadSettings(
+                live.animationBounds(),
+                live.animation().blendInTicks(),
+                live.animation().blendOutTicks());
+    }
+
+    /**
      * The thresholds a rig's own animation clips are chosen with. Shaped to satisfy
      * {@code ClipSettingsSource}.
      *
@@ -328,14 +424,17 @@ public final class ConfigService {
      */
     private @NotNull ConfigReloadResult loadAndPublish() {
         final ConfigSnapshot previous = this.live.get();
-        final ConfigMapper.Result mapping = read();
+        final Reading reading = read();
+        final ConfigMapper.Result mapping = reading.mapping();
         if (!mapping.isSuccess()) {
-            return ConfigReloadResult.refused(previous, mapping.diagnostics());
+            // Nothing is written into a refused reload; see the class documentation.
+            return ConfigReloadResult.refused(previous, mapping.diagnostics(),
+                    describeMissing(reading.incomplete()));
         }
 
         final ConfigSnapshot fresh = mapping.snapshotOrThrow().withRevision(previous.revision() + 1L);
         this.live.set(fresh);
-        return ConfigReloadResult.applied(previous, fresh);
+        return ConfigReloadResult.applied(previous, fresh, complete(reading.incomplete()));
     }
 
     /**
@@ -347,31 +446,82 @@ public final class ConfigService {
      * of keeping whatever the previous reload happened to read. The file is the truth, including about
      * what it no longer says.
      *
-     * @return the mapping result, successful only when every file loaded and every value passed
+     * @return the mapping result, successful only when every file loaded and every value passed, and
+     *         every file that was missing declared keys
      */
-    private @NotNull ConfigMapper.Result read() {
+    private @NotNull Reading read() {
         final List<ConfigDiagnostic> failures = new ArrayList<>();
-        final PhysicsConfig physics = open(ConfigFile.PHYSICS, PhysicsConfig.class, failures);
-        final GaitConfig gait = open(ConfigFile.GAIT, GaitConfig.class, failures);
-        final RenderConfig render = open(ConfigFile.RENDER, RenderConfig.class, failures);
-        final SimulationConfig simulation = open(ConfigFile.SIMULATION, SimulationConfig.class, failures);
+        final List<Incomplete> incomplete = new ArrayList<>();
+        final PhysicsConfig physics =
+                open(ConfigFile.PHYSICS, PhysicsConfig.class, failures, incomplete);
+        final GaitConfig gait = open(ConfigFile.GAIT, GaitConfig.class, failures, incomplete);
+        final RenderConfig render = open(ConfigFile.RENDER, RenderConfig.class, failures, incomplete);
+        final SimulationConfig simulation =
+                open(ConfigFile.SIMULATION, SimulationConfig.class, failures, incomplete);
         final DiagnosticsConfig diagnostics =
-                open(ConfigFile.DIAGNOSTICS, DiagnosticsConfig.class, failures);
-        final AiConfig ai = open(ConfigFile.AI, AiConfig.class, failures);
-        final VehicleConfig vehicle = open(ConfigFile.VEHICLE, VehicleConfig.class, failures);
-        final MenuConfig menu = open(ConfigFile.MENU, MenuConfig.class, failures);
-        final ViewConfig view = open(ConfigFile.VIEW, ViewConfig.class, failures);
-        final BindingConfig binding = open(ConfigFile.BINDING, BindingConfig.class, failures);
-        final CommandConfig command = open(ConfigFile.COMMAND, CommandConfig.class, failures);
-        final InputConfig input = open(ConfigFile.INPUT, InputConfig.class, failures);
+                open(ConfigFile.DIAGNOSTICS, DiagnosticsConfig.class, failures, incomplete);
+        final AiConfig ai = open(ConfigFile.AI, AiConfig.class, failures, incomplete);
+        final VehicleConfig vehicle =
+                open(ConfigFile.VEHICLE, VehicleConfig.class, failures, incomplete);
+        final MenuConfig menu = open(ConfigFile.MENU, MenuConfig.class, failures, incomplete);
+        final ViewConfig view = open(ConfigFile.VIEW, ViewConfig.class, failures, incomplete);
+        final BindingConfig binding =
+                open(ConfigFile.BINDING, BindingConfig.class, failures, incomplete);
+        final CommandConfig command =
+                open(ConfigFile.COMMAND, CommandConfig.class, failures, incomplete);
+        final InputConfig input = open(ConfigFile.INPUT, InputConfig.class, failures, incomplete);
+        final BossConfig boss = open(ConfigFile.BOSS, BossConfig.class, failures, incomplete);
+        final AnimationConfig animation =
+                open(ConfigFile.ANIMATION, AnimationConfig.class, failures, incomplete);
 
         if (physics == null || gait == null || render == null || simulation == null
                 || diagnostics == null || ai == null || vehicle == null || menu == null
-                || view == null || binding == null || command == null || input == null) {
-            return new ConfigMapper.Result(null, failures);
+                || view == null || binding == null || command == null || input == null
+                || boss == null || animation == null) {
+            return new Reading(new ConfigMapper.Result(null, failures), incomplete);
         }
-        return ConfigMapper.map(physics, gait, render, simulation, diagnostics, ai, vehicle, menu,
-                view, binding, command, input);
+        return new Reading(
+                ConfigMapper.map(physics, gait, render, simulation, diagnostics, ai, vehicle, menu,
+                        view, binding, command, input, boss, animation),
+                incomplete);
+    }
+
+    /**
+     * What one pass over the directory produced: the mapping, and the files that were missing keys.
+     *
+     * @param mapping    the mapped snapshot or the reasons there is none
+     * @param incomplete every file that exists and does not declare every key, in read order
+     */
+    private record Reading(
+            @NotNull ConfigMapper.Result mapping,
+            @NotNull List<Incomplete> incomplete
+    ) {
+    }
+
+    /**
+     * One file on disk whose keys and this version's declarations do not agree, in either direction.
+     *
+     * <p>The configuration instance is kept rather than just the key list because completing the file is
+     * {@code save()} on this very object: it holds the file's own values for every key the file had, so
+     * saving it adds the missing keys without touching anything the operator set. Re-deriving that from
+     * the key list would mean a second load.
+     *
+     * @param file          which file it is, for the notice
+     * @param configuration the loaded instance, whose {@code save()} completes the file
+     * @param missing       the declared keys the file does not contain, in declaration order
+     * @param unknown       the keys the file contains that this version does not declare, in file order
+     */
+    private record Incomplete(
+            @NotNull ConfigFile file,
+            @NotNull GeneratedConfig configuration,
+            @NotNull List<String> missing,
+            @NotNull List<String> unknown
+    ) {
+
+        /** Whether this file has anything worth a notice. */
+        private boolean hasFindings() {
+            return !this.missing.isEmpty() || !this.unknown.isEmpty();
+        }
     }
 
     /**
@@ -381,19 +531,29 @@ public final class ConfigService {
      * {@link ConfigFactory#loadOrCreateAsync(File, Class)} would only hop to the same pool while making
      * the all-or-nothing join harder to read.
      *
+     * <p>A file that <strong>already existed</strong> is additionally checked against this version's
+     * declarations in both directions: declared keys it does not contain, and keys it contains that are
+     * no longer declared. One that did not exist has just been written in full and can be neither. See
+     * the class documentation for why those checks are here and what is done with the answers.
+     *
      * @param file     which file this is, for the diagnostic
      * @param type     the generated configuration class
      * @param failures accumulator of whole-file failures
+     * @param incomplete accumulator of files whose keys and this version's declarations disagree
      * @param <GeneratedConfigType> the generated configuration type
      * @return the loaded configuration, or {@code null} when it could not be read
      */
     private <GeneratedConfigType extends GeneratedConfig> @Nullable GeneratedConfigType open(
             @NotNull ConfigFile file,
             @NotNull Class<GeneratedConfigType> type,
-            @NotNull List<ConfigDiagnostic> failures
+            @NotNull List<ConfigDiagnostic> failures,
+            @NotNull List<Incomplete> incomplete
     ) {
+        final File path = new File(this.directory, file.fileName());
+        final boolean existed = path.isFile();
+        final GeneratedConfigType configuration;
         try {
-            return ConfigFactory.loadOrCreate(new File(this.directory, file.fileName()), type);
+            configuration = ConfigFactory.loadOrCreate(path, type);
         } catch (final RuntimeException exception) {
             // RuntimeException rather than IllegalStateException: the factory documents that one, but
             // broken YAML surfaces through Bukkit's parser and a reload must not die on a shape of
@@ -401,6 +561,153 @@ public final class ConfigService {
             failures.add(ConfigDiagnostic.ofFile(file, "could not be read: " + describe(exception)));
             return null;
         }
+        if (existed) {
+            final Incomplete report = compare(file, configuration, path, type);
+            if (report.hasFindings()) {
+                incomplete.add(report);
+            }
+        }
+        return configuration;
+    }
+
+    /**
+     * How {@code path}'s keys and {@code type}'s declarations differ, in both directions.
+     *
+     * <p>Asked of {@link ConfigInspector}, which reads the same {@code contains(key)} the generated
+     * {@code load()} reads, so "absent here" and "fell back to its compiled default there" are the same
+     * set rather than two approximations of it. The other direction is the file's own leaf keys less the
+     * declared ones.
+     *
+     * <p>Answers nothing found rather than throwing for anything that goes wrong, including the
+     * inspector finding no annotated keys at all: this is a report about the file, and failing to produce
+     * it is not a reason to refuse a reload that otherwise parsed. The file has already been loaded
+     * successfully by the time this runs, so a syntax error is not among the possibilities.
+     *
+     * @param file          which file this is
+     * @param configuration the loaded instance
+     * @param path          the file on disk
+     * @param type          the generated configuration class, whose declaration carries the keys
+     * @return the report; empty lists when there is nothing to say or nothing could be read
+     */
+    private static @NotNull Incomplete compare(
+            @NotNull ConfigFile file,
+            @NotNull GeneratedConfig configuration,
+            @NotNull File path,
+            @NotNull Class<?> type
+    ) {
+        final ConfigInspection inspection;
+        try {
+            inspection = ConfigInspector.inspect(path.getName(), path, type);
+        } catch (final RuntimeException exception) {
+            return new Incomplete(file, configuration, List.of(), List.of());
+        }
+        if (!inspection.fieldMetadataAvailable()) {
+            return new Incomplete(file, configuration, List.of(), List.of());
+        }
+        final List<String> absent = new ArrayList<>();
+        for (final ConfigInspection.FieldReport field : inspection.fields()) {
+            if (!field.present()) {
+                absent.add(field.key());
+            }
+        }
+        return new Incomplete(file, configuration, absent, List.copyOf(inspection.unknownKeys()));
+    }
+
+    /**
+     * Writes every missing key back into its file and reports what was added.
+     *
+     * <p>Called only on a reload that is being applied. One failed write does not stop the others and
+     * does not fail the reload: the values are already in force either way, so a read-only directory
+     * costs the operator reach over those keys and nothing else — which is what the notice then says,
+     * instead of the write being silent about having not happened.
+     *
+     * @param incomplete the files that were missing keys
+     * @return one notice per file
+     */
+    private static @NotNull List<ConfigDiagnostic> complete(@NotNull List<Incomplete> incomplete) {
+        final List<ConfigDiagnostic> notices = new ArrayList<>(incomplete.size());
+        for (final Incomplete entry : incomplete) {
+            if (entry.missing().isEmpty()) {
+                describeUnknown(entry, notices);
+                continue;
+            }
+            try {
+                entry.configuration().save();
+                notices.add(ConfigDiagnostic.ofFile(entry.file(),
+                        entry.missing().size() + " key(s) were missing and have been added with their"
+                                + " declared defaults, which are the values that were already in force: "
+                                + String.join(", ", entry.missing())));
+            } catch (final RuntimeException exception) {
+                notices.add(ConfigDiagnostic.ofFile(entry.file(),
+                        entry.missing().size() + " key(s) are missing and are running on their declared"
+                                + " defaults; the file could not be rewritten to add them ("
+                                + describe(exception) + "): " + String.join(", ", entry.missing())));
+            }
+            describeUnknown(entry, notices);
+        }
+        return notices;
+    }
+
+    /**
+     * Reports the keys a file holds that this version does not declare, if any.
+     *
+     * <h2>Why the converse check exists, and why it is a notice rather than a deletion</h2>
+     * The missing-key report above covers a key this version declares and the file does not. The other
+     * direction is the same defect read backwards and it arrived with the first key this project ever
+     * <em>removed</em>: {@code input.yml}'s {@code staleAfterMillis} went in 2.0.0, and because
+     * {@code save()} preserves keys it does not know about, every server upgraded into that release still
+     * has the key sitting in the file — under the comment we generated for it, which describes behaviour
+     * the build no longer has. Read by nothing, reported by nothing. By this project's own rule — a key
+     * that exists and cannot be reached <em>is</em> the defect — a key that exists and lies about what it
+     * does is the same thing, so it gets the same treatment: named, on every reload, in the one channel
+     * that reaches both the console and {@code /imreload}.
+     *
+     * <p>Named and <strong>not removed</strong>, deliberately. The same preservation is what keeps an
+     * operator's own annotations and any key they added for their own purposes, and this layer cannot
+     * tell those apart from a key an upgrade retired — so it says what it found and leaves the file's
+     * text to the person who wrote it. A typo in a key name lands here too, which is the other thing
+     * that used to be silent.
+     */
+    private static void describeUnknown(
+            @NotNull Incomplete entry,
+            @NotNull List<ConfigDiagnostic> notices
+    ) {
+        if (entry.unknown().isEmpty()) {
+            return;
+        }
+        notices.add(ConfigDiagnostic.ofFile(entry.file(),
+                entry.unknown().size() + " key(s) in this file are not declared by this version and are"
+                        + " read by nothing — a key an upgrade removed, or a misspelt one. They are left"
+                        + " alone rather than deleted, because an operator's own keys look the same from"
+                        + " here: " + String.join(", ", entry.unknown())));
+    }
+
+    /**
+     * Reports the missing keys without writing anything.
+     *
+     * <p>The refused-reload half of {@link #complete}. The keys are named either way, because an
+     * operator whose reload was refused still has keys they cannot reach, and the fix for the one is
+     * not the fix for the other.
+     *
+     * @param incomplete the files that were missing keys
+     * @return one notice per file
+     */
+    private static @NotNull List<ConfigDiagnostic> describeMissing(
+            @NotNull List<Incomplete> incomplete
+    ) {
+        final List<ConfigDiagnostic> notices = new ArrayList<>(incomplete.size());
+        for (final Incomplete entry : incomplete) {
+            if (!entry.missing().isEmpty()) {
+                notices.add(ConfigDiagnostic.ofFile(entry.file(),
+                        entry.missing().size() + " key(s) are missing and are running on their declared"
+                                + " defaults; they will be added once a reload is applied: "
+                                + String.join(", ", entry.missing())));
+            }
+            // Reported on a refusal too: an undeclared key is a statement about the file's text, and the
+            // operator reading a refusal is already in the file.
+            describeUnknown(entry, notices);
+        }
+        return notices;
     }
 
     /**

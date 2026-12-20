@@ -1,0 +1,228 @@
+# DRAFT — NOT SHIPPED. Vehicle rig for avion.bbmodel ("redtail-biplane"), written 2026-12-13
+# against the model as extracted that day (16 groups, 75 elements: 71 cubes + 4 locators,
+# ZERO animations). This file lives in docs/ on purpose: rigs/ is scanned by ShippedRigsTest
+# (integrated-models-internal/build.gradle.kts sets integratedModels.rigsDir to rigs/ and
+# nothing else), and this draft must not join a build another agent is keeping green. Move it
+# to rigs/plane.yml only once the BLOCKER below is resolved in the model.
+#
+# ============================== BLOCKER FOR THE RIGGER =====================================
+# THREE OF THE FOUR SEATS CANNOT RESOLVE ON THE MODEL AS SHIPPED. The seat layer resolves a
+# locator through the renderer's own name lookup (Tracker.bone(String) -> BonePredicate.name,
+# which is bare-name, case-insensitive, FIRST match over a parent-before-child flatten), and
+# the model wraps each locator in a GROUP of the same name:
+#
+#     asientos > piloto (group)       > piloto (locator)        [0, 25, 8.25]
+#     asientos > pasajeroAla (group)  > pasajeroAla (locator)   [-22.5, 37.25, -8]
+#     asientos > pasajeroAla1 (group) > pasajeroAla1 (locator)  [22.5, 37.25, -8]
+#     asientos > pasajeroCabina (grp) > pasaejerocabina (loc)   [0, 25, 18.75]  <- misspelled,
+#                                                                  so this one alone resolves
+#
+# The parent group is found FIRST, it is not derived from a locator element, and the engine
+# then answers Resolution.BONE — "the rigger pointed at a bone. Reported, never seated on"
+# (TrackerSeatLocators.resolve). So piloto, pasajeroAla and pasajeroAla1 would appear in the
+# seat chart as bones and nobody could board those seats; only the misspelled cabin locator
+# would work. FIX IN BLOCKBENCH, either way works:
+#   (a) RECOMMENDED: delete the four wrapper groups (they hold no cubes) and leave the four
+#       locators as direct children of `asientos` — this file then works unchanged; or
+#   (b) rename the locators (e.g. pilotoSeat, cabinaSeat, alaIzqSeat, alaDerSeat, matching
+#       sled.bbmodel's driverSeat/passengerSeat convention) and update the `seats:` list here.
+# While fixing it, consider correcting `pasaejerocabina` -> `pasajeroCabina`'s spelling on the
+# LOCATOR too — but if it stays misspelled, this file names what the model has (sled.yml's
+# rule: name what the model has; do not rename the model to match the instinct).
+#
+# ============================== TWO MORE RIGGER NOTES ======================================
+# 1. The `plane` group carries a bind-pose rotation of [11, 0, 0] — the taildragger ground
+#    stance, 11 degrees of pitch baked into the asset. The whole-model flight attitude is
+#    applied OUTSIDE the bind pose by the renderer, so in level flight the fuselage will sit
+#    those 11 degrees off unless (a) the rigger zeroes the group rotation and models the
+#    stance into the gear instead, or (b) the flight controller biases its displayed pitch.
+#    Decide before tuning anything that reads the nose angle.
+# 2. The wheels pivot at their own hubs (wheelR origin [10.8, 6.4, -11]; wheelL mirrored), so
+#    a rotational spring there can only ROCK the wheel about the hub — it cannot translate it
+#    up a strut. That still reads as suspension chatter (see the block below), but if real
+#    vertical travel is wanted the wheel groups need re-pivoting at the gear attachment
+#    (around [±6.5, 13.5, -9.5], where gear_fR/gear_fL sit) so the wheel swings on an arm.
+#    A pose is rotation-only by hard invariant; no rig can move a bone off its pivot.
+#
+# Two facts about the asset shape the rest of this file, both the sled's own facts:
+#
+# It ships ZERO animations — so nothing competes for its bones. No bone is animation-owned,
+# and there is deliberately no `clips:` section because there is nothing to name. Every
+# motion on this aircraft is therefore code: the whole-model attitude (pitch and yaw through
+# the renderer's ModelRotation, roll folded into the per-bone transforms), the control
+# surfaces and the propeller through Model.holdBoneRotation, and the wheels through the
+# spring physics declared below. The six animal rigs in this folder are the opposite case.
+#
+# And it carries real locator elements, so its seats can resolve (once the blocker above is
+# fixed) rather than logging an empty seat chart.
+name: plane
+model: avion
+
+# The only kind that may declare `seats`. Without this line the whole section at the bottom
+# is dropped with a warning naming `kind`, and the result is a plane nobody can board.
+kind: vehicle
+
+# No legs, and this switch is the only thing between this airframe and a walk cycle. The
+# sled's lesson: a rig that says nothing about walking is driven by the conventional limb
+# names. Nothing here matches that convention's lists (`plane`, `cockpit`, `prop`, ...), but
+# the switch is stated anyway because it is one line and the failure it prevents — a
+# synthesised gait writing ABSOLUTE torso values into the fuselage under the attitude the
+# control step just decided — is the worst outcome this file can cause. Nothing but
+# `enabled` is written, because with the gait off every other key in the block warns.
+gait:
+  enabled: false
+
+bones:
+  # The fuselage chain carries no physics, and that is a decision rather than an omission:
+  # `plane` is the ancestor of every seat locator (they hang under `asientos`, a child of
+  # `plane` that this file deliberately does NOT declare), and a pose on an ancestor moves
+  # everything under it — secondary motion here would rock the riders instead of decorating
+  # the aircraft. The whole-model attitude already has exactly one writer, the control step.
+  root: {}
+  plane:
+    parent: root
+
+  # The four wrapper groups under `asientos`, and `asientos` itself, are deliberately NOT
+  # declared: they hold no cubes, nothing drives them, and three of them share a bare name
+  # with the locator they wrap (see the BLOCKER above). A rig bone that is never posed and
+  # never sprung is a name that can only collide.
+
+  # THE CONTROL SURFACES: both ailerons, the elevator and the rudder. NO physics, on
+  # purpose — these are controller-driven through the published bone-hold seam
+  # (Model.holdBoneRotation, degrees), exactly the sled's pedals: physics ADDS to whatever
+  # is written, so a spring here would ride on top of a commanded deflection and read as a
+  # surface that is not bolted on. Declared so the chains exist and the controller has
+  # something to name. Deflection axes, from the pivots:
+  #   ailerons  — pivot on the upper-wing trailing edge at [±24, 36.7, -3]; deflection is
+  #               PITCH (the surface tilts about the wing's spanwise X axis), mirrored by
+  #               the controller (left up, right down) to show a roll command.
+  #   elevator  — pivot at [0, 26.5, 36], tail; deflection is PITCH.
+  #   rudder    — pivot at [0, 30, 36], tail fin; deflection is YAW.
+  aileronL:
+    parent: plane
+  aileronR:
+    parent: plane
+  elevator:
+    parent: plane
+  rudder:
+    parent: plane
+
+  # THE PROPELLER: spinner + blade_up + blade_down in one group pivoted on the nose at
+  # [0, 25, -25]. NO physics — it is spun by the controller pushing a growing ROLL hold
+  # (rotation about the model's forward axis) each control step. Two facts make that cheap
+  # and one bounds it:
+  #   - BoneHolds.holdingDegrees answers `this` for an unchanged angle, so a stopped prop
+  #     costs nothing; cost accrues only while the angle moves, which spinning is.
+  #   - The controller should wrap its accumulator into [-180, 180) before pushing, so the
+  #     float never grows without bound.
+  #   - HARD BOUND: a bone transform interpolates as a quaternion on the client, SHORTEST
+  #     path, so the angle pushed between two EMISSIONS (render.yml emissionHz, not control
+  #     steps) must stay under 180 degrees or the prop visibly reverses. At 10 Hz emission
+  #     that caps the visual spin under 1800 deg/s (300 rpm); tune the visual rate key in
+  #     the consumer well under that and sell speed with the spinner's glow/trail instead.
+  prop:
+    parent: plane
+
+  # The cockpit furniture. `cockpit` is a pass-through carrier; the yoke gets the sled
+  # yoke's small spring — a control column has play in it — with PITCH as the loose axis,
+  # because an aircraft stick works fore-aft. The controller will also HOLD the yoke to
+  # show the rider's pitch input, and a hold SUSPENDS the spring (all axes, zeroed) for
+  # exactly as long as it is held: the play reads between inputs, never during them. That is
+  # the documented hold/physics interaction, not a conflict. The yoke's bind pose already
+  # leans 45 degrees ([45, 0, 0]); both the spring and any hold compose on top of it.
+  #
+  # `gravity: 0` is stated rather than inherited on every spring in this file, the sled's
+  # reason verbatim: zero is what makes a spring a spring, but it arrives from a server key
+  # (`defaultSpringGravity`), and a plane whose yoke and wheels droop because somebody
+  # raised that key is a bug nobody would trace back to here.
+  cockpit:
+    parent: plane
+  yoke:
+    parent: cockpit
+    physics:
+      kind: spring
+      stiffness: 0.26
+      damping: 0.07
+      gravity: 0
+      mass: 1.4
+      wind: 0.5
+      reach: [0.0, 1.0, 0.0]      # the column stands up out of the floor
+      limits:
+        pitch: [-8, 8]            # the working axis: fore-aft stick play
+        yaw: [-4, 4]
+        roll: [-4, 4]
+
+  # THE WHEELS — the suspension, and the one place on this airframe where physics is the
+  # obvious answer. `spring`, not `pendulum`: a landing gear flexes and returns, it does not
+  # hang. Each wheel is 5 cubes (four tyre segments at 45-degree offsets plus a hubcap)
+  # pivoted at its own hub, so what the spring does is ROCK the assembly about the hub —
+  # pitch chatter under acceleration, braking and landings — rather than travel up a strut;
+  # see rigger note 2 for what real travel would take.
+  #
+  # The reach is what makes the chatter land on the PITCH axis. The solver's wind term
+  # crosses the reach with the apparent wind: a reach with a Y component turns fore-aft wind
+  # (taxi acceleration, the landing's forward speed) into pitch torque, and the small -Z
+  # keeps a vertical gust (the landing thump, sampled off the root's own motion) feeding the
+  # same axis. The X components mirror so the two legs load asymmetrically in a swerve, the
+  # sled's two-ski reasoning verbatim.
+  #
+  # Stiffer and heavier than the yoke — gear that wobbles reads as loose, not sprung — and
+  # damping strictly under mass (0.12 < 1.4), which is the stability bound the loader
+  # enforces at 60 Hz: past damping == mass the explicit velocity update flips sign.
+  # Limits small enough that a hard landing reads as load on a sprung part, never as a part
+  # coming loose; yaw is near-shut because a wheel that weathervanes reads as broken.
+  wheels: {}                      # DOES NOT EXIST IN THE MODEL — see note below
+  wheelL:
+    parent: plane
+    physics:
+      kind: spring
+      stiffness: 0.4
+      damping: 0.12
+      gravity: 0
+      mass: 1.4
+      wind: 0.7
+      reach: [-0.2, -1.0, -0.3]
+      limits:
+        pitch: [-12, 12]
+        yaw: [-3, 3]
+        roll: [-4, 4]
+  wheelR:
+    parent: plane
+    physics:
+      kind: spring
+      stiffness: 0.4
+      damping: 0.12
+      gravity: 0
+      mass: 1.4
+      wind: 0.7
+      reach: [0.2, -1.0, -0.3]
+      limits:
+        pitch: [-12, 12]
+        yaw: [-3, 3]
+        roll: [-4, 4]
+
+# NOTE ON `wheels:` ABOVE: placeholder to record a decision the mover of this file must
+# make, then DELETE THE LINE — the model has no group called `wheels` (wheelL and wheelR are
+# direct children of `plane`), and the bind validator refuses a rig naming a bone the model
+# does not carry. It is left here, loudly, so the deletion is a decision and not an
+# oversight. (A draft in docs/ is the one place this is acceptable.)
+
+# Where the riders sit. A LIST, because riders are offered seats in file order: the pilot is
+# written FIRST, so the pilot's seat is index 0 and the first player to board takes the
+# controls — the sled's argument, and the geometry agrees: the pilot locator ([0, 25, 8.25],
+# 1.56 blocks up, just aft of the yoke at z -1.6) is the front cockpit of a tandem biplane,
+# the cabin locator ([0, 25, 18.75]) the rear one, and the two wing positions stand on the
+# upper wing at [±22.5, 37.25, -8] — wing-walkers, 2.33 blocks up and 1.4 blocks outboard.
+#
+# Every name below is the LOCATOR's name as the model ships it, including the misspelled
+# `pasaejerocabina` — matched case-insensitively on the bare name. NONE OF THE FIRST THREE
+# RESOLVES until the wrapper groups are removed or renamed; see the BLOCKER at the top.
+#
+# No `offset` on any seat: the rigger put the locators where hips belong, and inventing a
+# trim here would be guessing against the one person who had the model open.
+seats:
+  - locator: piloto
+    driver: true
+  - locator: pasaejerocabina
+  - locator: pasajeroAla
+  - locator: pasajeroAla1

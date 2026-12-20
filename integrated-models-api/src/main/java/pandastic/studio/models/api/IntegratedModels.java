@@ -3,11 +3,13 @@ package pandastic.studio.models.api;
 import org.jetbrains.annotations.NotNull;
 import pandastic.studio.models.api.ai.CreatureAi;
 import pandastic.studio.models.api.binding.ModelBinder;
+import pandastic.studio.models.api.boss.BossBinder;
 import pandastic.studio.models.api.decoration.DecorationBinder;
 import pandastic.studio.models.api.input.PlayerInputController;
 import pandastic.studio.models.api.model.ModelManager;
 import pandastic.studio.models.api.rig.Rig;
 import pandastic.studio.models.api.vehicle.VehicleBinder;
+import pandastic.studio.models.api.vehicle.VehicleHudRegistry;
 
 import java.util.Collection;
 import java.util.Optional;
@@ -19,9 +21,11 @@ import java.util.Optional;
  * reloaded or replaced.
  *
  * <h2>What is on here, and what deliberately is not</h2>
- * Exactly the things a consumer cannot build for itself: the rigs this server loaded, the three ways to
- * put one of them into the world — on an entity, at a location, or as something a player rides — the
- * registry of everything that is currently up, and the AI service when the server has an adapter for it.
+ * Exactly the things a consumer cannot build for itself: the rigs this server loaded, the four ways to
+ * put one of them into the world — on an entity, at a location, as something a player rides, or as
+ * something a party fights — the registry of everything that is currently up, what a player is pressing,
+ * the AI service when the server has an adapter for it, and the one door through which a plugin can reach
+ * a vehicle it did <em>not</em> create ({@link #getVehicleHudRegistry()}).
  *
  * <p>Everything else this plugin owns is plumbing and stays off here on purpose. The simulation loop,
  * the configuration service, the rig loader and the render seam are how this plugin schedules and tunes
@@ -76,6 +80,44 @@ public interface IntegratedModels {
      * @return the vehicle layer's entry point
      */
     @NotNull VehicleBinder getVehicleBinder();
+
+    /**
+     * How a creature becomes a boss: a health pool of this plugin's own, scaled to the arena, with
+     * phases, attacks, projectiles and summons.
+     *
+     * <p>Safe to hold, for the three binders' reason, and <strong>never absent</strong> — which is the
+     * difference between this and {@link #getCreatureAi()}. A boss needs no NMS adapter, because the
+     * pool it dies from is this plugin's arithmetic rather than the platform's health attribute and the
+     * three writes a bind makes are plain platform API. What a server with no adapter loses is only a
+     * summon's ability to carry an {@code AiPlan}, which is that layer's limitation rather than this
+     * one's.
+     *
+     * <p>Unlike the three binders, this one takes a {@code RiggedModel} the caller has already bound
+     * rather than a rig name, and then <strong>owns that visual's lifetime</strong>. That is deliberate:
+     * a boss is a composition of a creature and a renderable, and the alternative — a factory seam of its
+     * own — would make this layer decide how the visual is bound, which is exactly what
+     * {@link #getModelBinder()} is for.
+     *
+     * @return the boss layer's entry point
+     */
+    @NotNull BossBinder getBossBinder();
+
+    /**
+     * Where a plugin that did not create a vehicle puts something on its riders' HUD.
+     *
+     * <p>Server-wide and mutable, which is exactly why it is reached from here rather than supplied at
+     * creation: a race plugin does not spawn anybody's sled, so it has no {@code VehicleSetup} to
+     * contribute to. This is the only door through which a third plugin can reach a vehicle it does not
+     * own, which makes it precisely "a thing a consumer cannot build for itself".
+     *
+     * <p>Safe to hold, and safe from any thread. A plugin that registers an element <strong>must</strong>
+     * call {@link VehicleHudRegistry#unregisterAll} from its own {@code onDisable}: an element is resolved
+     * from the registering plugin's classloader, and one left behind fails on its first lazy class load
+     * after that loader closes, inside somebody else's vehicle's control step.
+     *
+     * @return the registry
+     */
+    @NotNull VehicleHudRegistry getVehicleHudRegistry();
 
     /**
      * The creature AI service, when this server has an NMS adapter for its Minecraft version.

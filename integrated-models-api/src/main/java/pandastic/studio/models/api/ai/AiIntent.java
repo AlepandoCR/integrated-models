@@ -20,6 +20,13 @@ import org.jetbrains.annotations.Nullable;
  * place in this plugin where a region thread writes state another thread is integrating, and the
  * failure would be a bone wound up over seconds rather than anything that looks like a race.
  *
+ * <h2>And what applies it</h2>
+ * {@link AiController#driveIntent()}, which is the engine's own driver and the only one a creature may have.
+ * A consumer's own loop over {@link AiController#intent()} is a second writer of the creature's rotation,
+ * which nothing in this api can detect — and on a creature that has to be held still it defeats the hold
+ * outright, because the platform's own look call turns the creature whatever its tick is doing. See
+ * {@link AiController} for the measurement.
+ *
  * <h2>Rotation-only is not a rule here</h2>
  * It is a rule for a <em>pose</em>, which may never move a bone off its pivot. An intent is the layer
  * above that: it says where the creature should go and what it should look at, and something else turns

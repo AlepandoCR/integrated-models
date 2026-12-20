@@ -1,5 +1,8 @@
 package pandastic.studio.models.internal.render;
 
+import pandastic.studio.models.api.render.CadenceBounds;
+import pandastic.studio.models.api.render.EmissionCadence;
+import pandastic.studio.models.api.rig.AnimationOwnership;
 import pandastic.studio.models.api.rig.ProfileBounds;
 import pandastic.studio.models.api.rig.Rig;
 import pandastic.studio.models.api.rig.RigBounds;
@@ -27,7 +30,16 @@ final class RenderFixtures {
      */
     static final AnimationOwnership OWNERSHIP = AnimationOwnership.RENDERER;
 
-    static final RenderSettings SETTINGS = new RenderSettings(EPSILON_RADIANS, BONE_NAME_LIMIT, OWNERSHIP);
+    /**
+     * The shipped per-viewer cadence: equal to the pose rate, so a per-viewer hold reaches its viewer on
+     * the same emission the rest of the model does. Built against the pose rate because that is the unit
+     * a per-viewer interval is counted in; see {@code RenderSettings#viewerCadence()}.
+     */
+    static final EmissionCadence VIEWER_CADENCE =
+            EmissionCadence.of(10, 10, new CadenceBounds(2, 59));
+
+    static final RenderSettings SETTINGS =
+            new RenderSettings(EPSILON_RADIANS, BONE_NAME_LIMIT, OWNERSHIP, VIEWER_CADENCE);
 
     static final RigBounds RIG_BOUNDS = new RigBounds(256);
 

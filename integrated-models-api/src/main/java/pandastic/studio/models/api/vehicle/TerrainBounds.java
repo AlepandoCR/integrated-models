@@ -16,6 +16,10 @@ package pandastic.studio.models.api.vehicle;
  * @param maxStepHeightBlocks        the highest step any vehicle may climb, in blocks
  * @param maxStepDurationTicks       the longest a climb may be spread over, in ticks
  * @param minAngleBlendPerTick       the slowest any vehicle may approach a new angle
+ * @param maxLaunchEfficiency        the most of its own speed any vehicle may redirect upward when a
+ *                                   surface it was climbing runs out, in {@code [0, 1]}. {@code 0}
+ *                                   forbids jumping on this server and {@code 1} permits the physical
+ *                                   maximum of the term, which cannot add energy
  */
 public record TerrainBounds(
         float maxBankDegrees,
@@ -23,8 +27,38 @@ public record TerrainBounds(
         float maxAccelerationPitchDegrees,
         float maxStepHeightBlocks,
         int maxStepDurationTicks,
-        float minAngleBlendPerTick
+        float minAngleBlendPerTick,
+        float maxLaunchEfficiency
 ) {
+
+    /**
+     * The ranges in the shape this record had before 2.1.0: the same six arguments, in the same order.
+     *
+     * <p>The seventh is supplied as <strong>{@code 0F}</strong>, and that asymmetry with
+     * {@link TerrainResponse}'s own compatibility forms is the point: a configuration that has not been
+     * taught about launches has not permitted one. It is {@code maxDriftTurnMultiplier}'s own argument,
+     * and it is what keeps {@link VehicleBounds#NO_TERRAIN} admitting exactly
+     * {@link TerrainResponse#NONE} through this form — a ceiling of zero accepts only an efficiency of
+     * zero, which is the only one those compatibility forms produce.
+     *
+     * @param maxBankDegrees              see {@link #maxBankDegrees()}
+     * @param maxSlopePitchDegrees        see {@link #maxSlopePitchDegrees()}
+     * @param maxAccelerationPitchDegrees see {@link #maxAccelerationPitchDegrees()}
+     * @param maxStepHeightBlocks         see {@link #maxStepHeightBlocks()}
+     * @param maxStepDurationTicks        see {@link #maxStepDurationTicks()}
+     * @param minAngleBlendPerTick        see {@link #minAngleBlendPerTick()}
+     */
+    public TerrainBounds(
+            float maxBankDegrees,
+            float maxSlopePitchDegrees,
+            float maxAccelerationPitchDegrees,
+            float maxStepHeightBlocks,
+            int maxStepDurationTicks,
+            float minAngleBlendPerTick
+    ) {
+        this(maxBankDegrees, maxSlopePitchDegrees, maxAccelerationPitchDegrees, maxStepHeightBlocks,
+                maxStepDurationTicks, minAngleBlendPerTick, 0F);
+    }
 
     public TerrainBounds {
         requirePositive(maxBankDegrees, "maxBankDegrees");
@@ -40,6 +74,16 @@ public record TerrainBounds(
                 || minAngleBlendPerTick <= 0F || minAngleBlendPerTick > 1F) {
             throw new IllegalArgumentException(
                     "minAngleBlendPerTick must be in (0, 1] but was " + minAngleBlendPerTick);
+        }
+        // The one ceiling here with an upper bound of its own, because the api already refuses an
+        // efficiency above one: a ceiling above it would be a permission no profile could ever use, which
+        // is the shape minTurnAuthorityAtTopSpeed's own bound exists to refuse.
+        if (!Float.isFinite(maxLaunchEfficiency)
+                || maxLaunchEfficiency < 0F || maxLaunchEfficiency > 1F) {
+            throw new IllegalArgumentException(
+                    "maxLaunchEfficiency must be in [0, 1] but was " + maxLaunchEfficiency
+                            + "; one is the physical maximum of the term a response may carry, so a"
+                            + " ceiling above it could not be reached by any profile");
         }
     }
 

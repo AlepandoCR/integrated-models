@@ -34,6 +34,12 @@ import java.util.UUID;
  * be a second copy of the one piece of this plugin that cannot be unit-tested. So the pose half is the
  * entity path's, verbatim, and only the three decoration-specific operations are new.
  *
+ * <h2>The appearance delegations were unreachable until 2.1.0 — all of them</h2>
+ * {@code DecorationImpl} implemented none of {@code Model}'s appearance vocabulary, so a fully wired
+ * adapter sat behind a seam nothing ever called. They are reached now, {@link #setRotation} aside, which
+ * is documented at its own declaration. Worth recording because "the backend is wired" was true the whole
+ * time and was never the same claim as "the operation works".
+ *
  * <h2>Sight tracing is switched off, and that is not a preference</h2>
  * The renderer's default modifier filters every viewer through a line-of-sight test. For a decoration
  * that is wrong twice over: this plugin's viewer list <em>is</em> the decision — a plugin showing a
@@ -113,6 +119,19 @@ public final class TrackerDecorationRendering implements DecorationRendering {
         this.poses.setScale(scale);
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p><strong>Nothing calls this today, and that is deliberate rather than an omission.</strong>
+     * {@code DecorationImpl} keeps {@code Model}'s no-op for the whole-model rotation, because a dummy
+     * tracker's own constructor installs {@code rotation(() -> new ModelRotation(location.pitch(),
+     * location.yaw()))} — so a decoration's placement is already the single writer, and replacing the
+     * supplier here would give it a second one whose value the next {@code moveTo} silently undoes.
+     *
+     * <p>Kept wired rather than deleted so that a future caller gets the operation rather than a
+     * different seam's no-op, and documented here so that a reader who finds it unreferenced knows which
+     * of the two it is.
+     */
     @Override
     public void setRotation(float pitchDegrees, float yawDegrees) {
         this.poses.setRotation(pitchDegrees, yawDegrees);

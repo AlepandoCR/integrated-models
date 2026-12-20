@@ -23,6 +23,13 @@ public enum InputKind {
      * <p>{@link InputTrace#heldNanos(InputKey)} is meaningful, so {@link InputCombination#hold} and a
      * chord of several keys both mean what they look like. {@link InputTrace#justPressed(InputKey)} is
      * the edge and is strictly rarer than {@link InputTrace#isDown(InputKey)}.
+     *
+     * <p>One thing to know about a hold, because it follows from where the state comes from: the client
+     * reports a held key when it goes down and not again, so a <em>bound</em> combination is evaluated
+     * at an input change and a {@code hold} on its own becomes true at the next change rather than at
+     * the threshold itself. A consumer that wants the threshold to fire on time polls
+     * {@link PlayerInputController#snapshot(org.bukkit.entity.Player)} from its own step, where the
+     * snapshot is stamped at the read.
      */
     HELD,
 

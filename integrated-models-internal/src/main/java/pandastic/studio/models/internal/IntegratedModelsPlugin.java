@@ -11,11 +11,13 @@ import pandastic.studio.core.service.api.PandasticCore;
 import pandastic.studio.models.api.IntegratedModels;
 import pandastic.studio.models.api.ai.CreatureAi;
 import pandastic.studio.models.api.binding.ModelBinder;
+import pandastic.studio.models.api.boss.BossBinder;
 import pandastic.studio.models.api.decoration.DecorationBinder;
 import pandastic.studio.models.api.input.PlayerInputController;
 import pandastic.studio.models.api.model.ModelManager;
 import pandastic.studio.models.api.rig.Rig;
 import pandastic.studio.models.api.vehicle.VehicleBinder;
+import pandastic.studio.models.api.vehicle.VehicleHudRegistry;
 import pandastic.studio.models.internal.command.HealthCommand;
 import pandastic.studio.models.internal.command.MenuCommand;
 import pandastic.studio.models.internal.command.ReloadCommand;
@@ -171,6 +173,16 @@ public class IntegratedModelsPlugin extends JavaPlugin implements IntegratedMode
     @Override
     public @NotNull VehicleBinder getVehicleBinder() {
         return runtime().vehicles();
+    }
+
+    @Override
+    public @NotNull BossBinder getBossBinder() {
+        return runtime().bosses();
+    }
+
+    @Override
+    public @NotNull VehicleHudRegistry getVehicleHudRegistry() {
+        return runtime().hudElements();
     }
 
     @Override

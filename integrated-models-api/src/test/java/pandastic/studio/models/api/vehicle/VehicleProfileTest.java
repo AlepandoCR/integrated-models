@@ -311,6 +311,140 @@ class VehicleProfileTest {
                 .build());
     }
 
+    // ------------------------------------------------------------------------------ drifting
+
+    @Test
+    void theElevenArgumentFormDoesNotDrift() {
+        // The shape this record had before 2.0.0, and the two values it supplies are identities: the
+        // multiplicative one for the turn and the additive one for the gate.
+        final VehicleProfile ported = new VehicleProfile(1F, 0.5F, 0F, 0.25F, 0.5F, 0.5F, 10F, 1F,
+                ControlScheme.TURNING, VehicleKind.GROUND, TerrainResponse.NONE);
+
+        assertAll(
+                () -> assertEquals(1F, ported.driftTurnMultiplier()),
+                () -> assertEquals(0F, ported.driftMinSpeedBlocksPerTick()),
+                () -> assertFalse(ported.drifts()),
+                () -> assertEquals(10F, ported.driftingTurnRateDegreesPerTick()),
+                // And the nine-argument factory, which predates the terrain layer as well.
+                () -> assertFalse(VehicleProfile.withoutTerrain(
+                        1F, 0F, 0F, 1F, 1F, 0F, 10F, 1F, ControlScheme.TURNING).drifts())
+        );
+    }
+
+    @Test
+    void aProfileDriftsFromEitherHalfAlone() {
+        // A disjunction on purpose. One turns tighter and shows nothing for it; the other shows a lean
+        // without changing its line. Both are a drift, and it is "neither" that means the jump key is
+        // not consumed at all.
+        final VehicleProfile tighterOnly = VehicleProfile.builder(VehicleFixtures.BOUNDS)
+                .forwardSpeed(1F).acceleration(1F).braking(1F).turnRate(10F)
+                .driftTurn(1.5F)
+                .build();
+        final VehicleProfile leanOnly = VehicleProfile.builder(VehicleFixtures.BOUNDS)
+                .forwardSpeed(1F).acceleration(1F).braking(1F).turnRate(10F)
+                .terrain(new TerrainResponse(0F, 0F, 0F, 0F, 1, 0.2F, 20F, 0.4F, 0F, 3))
+                .build();
+
+        assertAll(
+                () -> assertTrue(tighterOnly.drifts()),
+                () -> assertEquals(15F, tighterOnly.driftingTurnRateDegreesPerTick()),
+                () -> assertTrue(leanOnly.drifts()),
+                () -> assertEquals(10F, leanOnly.driftingTurnRateDegreesPerTick())
+        );
+    }
+
+    @Test
+    void aMalformedDriftTermIsRefusedByName() {
+        assertAll(
+                () -> assertTrue(assertThrows(IllegalArgumentException.class,
+                        () -> drifting(0.5F, 0F)).getMessage().contains("driftTurnMultiplier"),
+                        "a drift that turns LESS tightly is the opposite of a drift"),
+                () -> assertTrue(assertThrows(IllegalArgumentException.class,
+                        () -> drifting(Float.NaN, 0F)).getMessage()
+                        .contains("driftTurnMultiplier")),
+                () -> assertTrue(assertThrows(IllegalArgumentException.class,
+                        () -> drifting(1.5F, -0.1F)).getMessage()
+                        .contains("driftMinSpeedBlocksPerTick"))
+        );
+    }
+
+    @Test
+    void aDriftMultiplierAboveTheCeilingIsRefusedNamingBoth() {
+        // The fixture permits three; four is outside it even though the resulting rate is inside the
+        // 45-degree turn ceiling.
+        final String message = assertThrows(IllegalArgumentException.class,
+                () -> VehicleProfile.builder(VehicleFixtures.BOUNDS)
+                        .forwardSpeed(1F).acceleration(1F).braking(1F).turnRate(10F)
+                        .driftTurn(4F)
+                        .build()).getMessage();
+
+        assertAll(
+                () -> assertTrue(message.contains("driftTurnMultiplier")),
+                () -> assertTrue(message.contains("maxDriftTurnMultiplier"))
+        );
+    }
+
+    @Test
+    void theProductIsCheckedAndIsNotImpliedByEitherFactor() {
+        // THE check that matters. Twenty degrees a tick is inside the fixture's 45-degree ceiling and a
+        // multiplier of three is exactly on its own ceiling, so both factors pass — and the drift rate
+        // is sixty, which is the fastest this vehicle would ever rotate and is past what the renderer's
+        // interpolation can follow.
+        final String message = assertThrows(IllegalArgumentException.class,
+                () -> VehicleProfile.builder(VehicleFixtures.BOUNDS)
+                        .forwardSpeed(1F).acceleration(1F).braking(1F)
+                        .turnRate(20F)
+                        .driftTurn(3F)
+                        .build()).getMessage();
+
+        assertAll(
+                () -> assertTrue(message.contains("turnRateDegreesPerTick * driftTurnMultiplier"),
+                        () -> "the product was not named: " + message),
+                () -> assertTrue(message.contains("maxTurnRateDegreesPerTick")),
+                // And the same two factors apart are each permitted, so the check is not redundant.
+                () -> VehicleProfile.builder(VehicleFixtures.BOUNDS)
+                        .forwardSpeed(1F).acceleration(1F).braking(1F).turnRate(20F).build(),
+                () -> VehicleProfile.builder(VehicleFixtures.BOUNDS)
+                        .forwardSpeed(1F).acceleration(1F).braking(1F).turnRate(10F)
+                        .driftTurn(3F).build()
+        );
+    }
+
+    @Test
+    void theGateIsCheckedAgainstTheSpeedCeiling() {
+        final String message = assertThrows(IllegalArgumentException.class,
+                () -> VehicleProfile.builder(VehicleFixtures.BOUNDS)
+                        .forwardSpeed(1F).acceleration(1F).braking(1F).turnRate(10F)
+                        .driftTurn(1.5F)
+                        .driftMinSpeed(5F)
+                        .build()).getMessage();
+
+        assertTrue(message.contains("driftMinSpeedBlocksPerTick"));
+    }
+
+    @Test
+    void aDriftLeanWithNothingToLeanFromIsRefused() {
+        // The NaN-roll guard, generalised. A profile that leans ONLY while drifting still divides by a
+        // turn rate, so a zero rate is the same zero-over-zero the ordinary bank is refused for — and
+        // short-circuiting on bankDegrees alone would have let this one through.
+        final String message = assertThrows(IllegalArgumentException.class,
+                () -> new VehicleProfile(1F, 0F, 0F, 1F, 1F, 0F, 0F, 1F, 1.5F, 0F,
+                        ControlScheme.TURNING, VehicleKind.GROUND,
+                        new TerrainResponse(0F, 0F, 0F, 0F, 1, 0.2F, 20F, 0.4F, 0F, 3)))
+                .getMessage();
+
+        assertAll(
+                () -> assertTrue(message.contains("driftBankDegrees"),
+                        () -> "the drift ceiling was not named: " + message),
+                () -> assertTrue(message.contains("turnRateDegreesPerTick"))
+        );
+    }
+
+    private static VehicleProfile drifting(float multiplier, float gate) {
+        return new VehicleProfile(1F, 0F, 0F, 1F, 1F, 0F, 10F, 1F, multiplier, gate,
+                ControlScheme.TURNING, VehicleKind.GROUND, TerrainResponse.NONE);
+    }
+
     private static VehicleProfile profile(
             float forward,
             float acceleration,

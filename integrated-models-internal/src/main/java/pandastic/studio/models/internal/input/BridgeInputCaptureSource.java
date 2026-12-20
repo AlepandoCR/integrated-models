@@ -78,9 +78,23 @@ public final class BridgeInputCaptureSource implements InputCaptureSource {
         this.sink = Objects.requireNonNull(target, "sink");
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Both halves, and the second one is the one that was missing. Nulling the sink stops a packet
+     * already in flight from reaching a controller that is being torn down; it does <strong>not</strong>
+     * take the handler out of anybody's pipeline, so until 2.0.0 a shutdown left our interceptor in
+     * every online player's connection — holding this plugin's classes across the classloader close that
+     * follows it, which is precisely the hazard {@link InputCaptureSource#stop()} documents. The quit
+     * path detaches one player; nothing detached the rest.
+     *
+     * <p>The order matters by a hair: the sink goes first, so a packet that lands between the two
+     * statements is dropped rather than dispatched.
+     */
     @Override
     public void stop() {
         this.sink = null;
+        this.bridge.detachAll();
     }
 
     @Override

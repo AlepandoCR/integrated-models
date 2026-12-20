@@ -1,4 +1,4 @@
-package pandastic.studio.models.internal.render;
+package pandastic.studio.models.api.rig;
 
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -18,7 +18,7 @@ import java.util.StringJoiner;
  * animated pose and ours in the rhythm of the emission rate. It reads as a renderer bug and it is two
  * writers disagreeing.
  *
- * <p>{@link pandastic.studio.models.api.rig.RigBone#animationOwned()} is the rig file saying which bones
+ * <p>{@link RigBone#animationOwned()} is the rig file saying which bones
  * those are. This enum is what the render layer does about it, and it is <strong>configuration</strong>
  * rather than a constant because the three answers below are genuinely different trade-offs and which
  * one a server wants depends on its models: a pack of hand-animated creatures wants {@link #RENDERER},
@@ -60,7 +60,8 @@ public enum AnimationOwnership {
      * only writer whose packet matters, because every emission carries the animation's current value as
      * well as its own, so there is nothing left to race.
      *
-     * <p>Two limitations, both documented where they arise in {@link AnimatedRotations}: only the
+     * <p>Two limitations, both documented where they arise in the engine's {@code AnimatedRotations}
+     * (named rather than linked, because this enum is published api and that class is not): only the
      * <em>rotation</em> of the clip is composed, so a bone whose clip also keyframes its position sits at
      * its authored offset while it rotates; and the composition is per bone rather than down the model
      * hierarchy, so an animated bone that is <em>not</em> in the rig does not carry its rig descendants.

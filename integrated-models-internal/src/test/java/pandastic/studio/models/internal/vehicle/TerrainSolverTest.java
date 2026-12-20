@@ -258,10 +258,15 @@ class TerrainSolverTest {
             assertEquals(0.25D, motion.rise(), EPSILON, "tick " + (tick + 1) + " of a four-tick climb");
             climbed += motion.rise();
             carried = motion.next();
+            // The vehicle actually goes where it was sent, which the next step observes. Without this
+            // the scripted vehicle would be told to rise and stay put, and the climb's servo would
+            // correctly re-command the shortfall — a vehicle that never moves is not what this is about.
+            this.sample.observe(GROUND_Y + climbed);
         }
 
         final TerrainAttitude finished = carried;
         final double total = climbed;
+        this.sample.observe(GROUND_Y + total);
         final TerrainSolver.Motion after = climbing(finished, profile);
         assertAll(
                 () -> assertEquals(1.0D, total, EPSILON),
@@ -333,6 +338,175 @@ class TerrainSolverTest {
         assertAll(
                 () -> assertEquals(0.75F, first.next().climbRemainingBlocks(), EPSILON),
                 () -> assertEquals(0.5F, second.next().climbRemainingBlocks(), EPSILON)
+        );
+    }
+
+    // ------------------------------------------------------------------ the step, raced against arrival
+
+    @Test
+    void theRiseIsFinishedBeforeTheBoxReachesTheFaceAtEverySpeedTheClearanceAllows() {
+        // The property the whole look-ahead exists for, asserted as arithmetic rather than by driving a
+        // cart at a kerb and looking at it. A climb is spread over the configured duration because a
+        // display interpolates across the window it was given — but the vehicle keeps travelling while
+        // it rises, and a rise still in flight when the box reaches the face is a vehicle stopped dead
+        // with a block to go. So the duration is bounded by the ticks of travel the clearance leaves.
+        //
+        // What is asserted is that the vehicle had not yet reached the face at the START of the step the
+        // rise completes on. Within that one step it is already clear, because the platform resolves a
+        // move's y axis before its horizontal ones — so the rise lands and the sweep that follows it is
+        // made from the raised box. See Direction#axisStepOrder, which is YXZ or YZX and never anything
+        // with a horizontal first.
+        final VehicleProfile profile = VehicleFixtures.terrainProfile(VehicleKind.GROUND, SNAPPING);
+        // Two blocks of room when the step first comes into view, which is about what the shipped
+        // four-column probe leaves a vehicle at the speeds this server permits.
+        final double seenAt = 2.0D;
+
+        for (final float speed : new float[] {0.05F, 0.2F, 0.42F, 0.63F, 1.25F, 4F}) {
+            final VehicleState moving = new VehicleState(speed, 0F, 0F);
+            TerrainAttitude carried = TerrainAttitude.LEVEL;
+            double y = GROUND_Y;
+            double clearance = seenAt;
+            double clearanceWhenFinished = Double.NaN;
+
+            for (int tick = 0; tick < 256 && Double.isNaN(clearanceWhenFinished); tick++) {
+                // A fresh reading every tick: how often one is taken is TerrainSampleGate's subject and
+                // not this one's. The step stays a block up and gets closer at the vehicle's own speed.
+                this.sample.set(GROUND_Y, GROUND_Y, true, GROUND_Y + 1.0D, 2.0D,
+                        Math.max(0.0D, clearance));
+                this.sample.observe(y);
+                final TerrainSolver.Motion motion = TerrainSolver.respond(
+                        carried, this.sample, profile, moving, moving, 1F, true);
+                y += motion.rise();
+                carried = motion.next();
+                if (y >= GROUND_Y + 1.0D - (double) EPSILON) {
+                    // The clearance as it was at the START of the step that finished the rise. Within
+                    // that one step the vehicle is already clear, because the platform resolves a move's
+                    // y before its horizontal axes — so this is the figure that must not be negative.
+                    clearanceWhenFinished = clearance;
+                }
+                clearance -= speed;
+            }
+
+            final float at = speed;
+            final double left = clearanceWhenFinished;
+            final double reached = y;
+            assertAll(
+                    () -> assertFalse(Double.isNaN(left),
+                            "at " + at + " blocks a tick the step was never climbed at all"),
+                    () -> assertEquals(GROUND_Y + 1.0D, reached, EPSILON,
+                            "at " + at + " blocks a tick the whole block has to be climbed"),
+                    () -> assertTrue(left >= 0.0D,
+                            () -> "at " + at + " blocks a tick the rise finished with " + left
+                                    + " blocks of clearance, which means the box had already reached"
+                                    + " the face of the step")
+            );
+        }
+    }
+
+    @Test
+    void aClimbWithNoMeasuredClearanceTakesItsWholeConfiguredDuration() {
+        // The compatibility half, and what every host that scripts a hillside rather than walking one
+        // reports. "I cannot say how far the obstacle is" is not "it is upon us": there is nothing to
+        // race, so the climb takes the window the profile asked for.
+        final VehicleProfile profile = VehicleFixtures.terrainProfile(VehicleKind.GROUND, SNAPPING);
+        this.sample.set(GROUND_Y, GROUND_Y, true, GROUND_Y + 1.0D,
+                TerrainSample.PROBE_RUN_BLOCKS, TerrainSample.NO_CLEARANCE);
+        final VehicleState fast = new VehicleState(1.25F, 0F, 0F);
+
+        final TerrainSolver.Motion motion = TerrainSolver.respond(
+                TerrainAttitude.LEVEL, this.sample, profile, fast, fast, 1F, true);
+
+        assertEquals(0.25D, motion.rise(), EPSILON);
+    }
+
+    @Test
+    void aStepSeenEarlyIsNotRisenOverUntilTheVehicleWillArriveWithinTheClimb() {
+        // Seeing early and rising early are not the same requirement, and conflating them is worse than
+        // the defect: a rise finished while the vehicle is still over its own column leaves it hanging a
+        // block above nothing, and by then the root's own gravity has four ticks of velocity behind it —
+        // about 0.3 blocks a tick — so it comes straight back down into the face it was about to clear.
+        // The probe looks several columns ahead so that the step is visible in time; this gate is what
+        // stops that turning into a hover.
+        final VehicleProfile profile = VehicleFixtures.terrainProfile(VehicleKind.GROUND, SNAPPING);
+        final VehicleState moving = new VehicleState(0.42F, 0F, 0F);
+
+        // Three blocks off: at 0.42 a tick over the four-tick climb the vehicle covers 1.68, so a rise
+        // started now would be finished with a block and a third still to travel.
+        this.sample.set(GROUND_Y, GROUND_Y, true, GROUND_Y + 1.0D, 3.0D, 3.0D);
+        final TerrainSolver.Motion early = TerrainSolver.respond(
+                TerrainAttitude.LEVEL, this.sample, profile, moving, moving, 1F, true);
+
+        // A block and a half off, which is inside that 1.68.
+        this.sample.set(GROUND_Y, GROUND_Y, true, GROUND_Y + 1.0D, 2.0D, 1.5D);
+        final TerrainSolver.Motion due = TerrainSolver.respond(
+                TerrainAttitude.LEVEL, this.sample, profile, moving, moving, 1F, true);
+
+        assertAll(
+                () -> assertFalse(early.hasRise(), "three blocks off is too early to start rising"),
+                () -> assertFalse(early.next().isClimbing()),
+                () -> assertTrue(due.hasRise(), "and a block and a half off is not"),
+                () -> assertTrue(due.next().isClimbing()),
+                // The nose still comes up from the grade, which is a target and not a displacement: a
+                // vehicle approaching a step leans into it before it starts rising over it.
+                () -> assertEquals(-8F, early.pitchDegrees(), EPSILON,
+                        "a block of rise over a three-block run is a third of the slope ceiling")
+        );
+    }
+
+    @Test
+    void aParkedVehicleAgainstAKerbStillClimbsIt() {
+        // The case the gate above must not swallow. A vehicle that is not moving covers no ground in the
+        // ticks of a climb, so "will you arrive within the climb" is false for it at every distance — and
+        // a vehicle shoved against a step, or one somebody built a step in front of, has to be able to
+        // get off it. The column it is entering is admitted regardless, which is where a kerb it is
+        // touching is.
+        final VehicleProfile profile = VehicleFixtures.terrainProfile(VehicleKind.GROUND, SNAPPING);
+        this.sample.set(GROUND_Y, GROUND_Y, true, GROUND_Y + 1.0D, 1.0D, 0.4D);
+
+        final TerrainSolver.Motion motion = TerrainSolver.respond(TerrainAttitude.LEVEL, this.sample,
+                profile, VehicleState.STOPPED, VehicleState.STOPPED, 1F, true);
+
+        assertAll(
+                () -> assertTrue(motion.hasRise()),
+                () -> assertEquals(0.25D, motion.rise(), EPSILON,
+                        "and it gets the whole smooth window, because nothing is approaching")
+        );
+    }
+
+    @Test
+    void aStepAlreadyTouchingTheBoxIsClimbedInOneTick() {
+        // The unstick, and the one case the look-ahead cannot help with: a vehicle that was pushed
+        // against a step, or one whose step was built in front of it, has no distance left to rise over.
+        // One tick is then the whole climb — abrupt, and the alternative is a vehicle that never gets off
+        // it, which is what it did before.
+        final VehicleProfile profile = VehicleFixtures.terrainProfile(VehicleKind.GROUND, SNAPPING);
+        this.sample.set(GROUND_Y, GROUND_Y, true, GROUND_Y + 1.0D, TerrainSample.PROBE_RUN_BLOCKS, 0.0D);
+        final VehicleState moving = new VehicleState(0.42F, 0F, 0F);
+
+        final TerrainSolver.Motion motion = TerrainSolver.respond(
+                TerrainAttitude.LEVEL, this.sample, profile, moving, moving, 1F, true);
+
+        assertAll(
+                () -> assertEquals(1.0D, motion.rise(), EPSILON),
+                () -> assertFalse(motion.next().isClimbing())
+        );
+    }
+
+    @Test
+    void aStepSeveralColumnsOffIsAGentlerGradeThanTheSameStepAdjacent() {
+        // The grade's denominator is the sample's own run and not a constant, because a block of rise
+        // three columns away genuinely is a third of the grade of the same block adjacent. What it buys
+        // is the nose coming up as the vehicle closes on a step rather than all at once at one column.
+        final VehicleProfile profile = VehicleFixtures.terrainProfile(VehicleKind.GROUND, SNAPPING);
+
+        this.sample.set(GROUND_Y, GROUND_Y, true, GROUND_Y + 0.5D, 1.0D, 1.0D);
+        final TerrainSolver.Motion near = stillOn(profile);
+        this.sample.set(GROUND_Y, GROUND_Y, true, GROUND_Y + 0.5D, 2.0D, 2.0D);
+        final TerrainSolver.Motion far = stillOn(profile);
+
+        assertAll(
+                () -> assertEquals(-12F, near.pitchDegrees(), EPSILON, "half a block over one is half"),
+                () -> assertEquals(-6F, far.pitchDegrees(), EPSILON, "and over two is a quarter")
         );
     }
 

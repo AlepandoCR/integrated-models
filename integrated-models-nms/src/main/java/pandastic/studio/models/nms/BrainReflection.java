@@ -15,9 +15,10 @@ import java.lang.invoke.VarHandle;
  * <h2>Why only two, when the brain API is mostly private</h2>
  * Because the parts that matter are public. Rebuilding a brain needs {@code pack()},
  * {@code Brain.provider(...)}, {@code makeBrain(...)}, {@code stopAll(...)},
- * {@code setCoreActivities(...)}, {@code setDefaultActivity(...)} and {@code useDefaultActivity()},
- * and every one of those is public API on the server side. What is not reachable is
- * <em>installing</em> the result:
+ * {@code setCoreActivities(...)}, {@code setDefaultActivity(...)} and {@code getActiveActivities()},
+ * and every one of those is public API on the server side — the last of them deprecated, which
+ * {@code FoliaBrainBridge.activate} both uses and justifies, because it is the only public route to the
+ * set that decides what a brain runs. What is not reachable is <em>installing</em> the result:
  *
  * <ol>
  *   <li><strong>The field.</strong> {@code LivingEntity.brain} is {@code protected} and is not in the

@@ -53,6 +53,10 @@ import java.util.Objects;
  *                               other component is here: a step that read the deadband from one
  *                               generation and the interval from the next would suppress a reading
  *                               against a rule no file describes
+ * @param hud                    what the operator permits a vehicle's rider HUD to cost. Here for the
+ *                               same reason, and with the same consequence: the HUD pass runs inside the
+ *                               control step, so the one snapshot read that decided the motion is the one
+ *                               that decides whether a line is sent
  */
 public record VehicleSettings(
         @NotNull VehicleBounds bounds,
@@ -62,7 +66,8 @@ public record VehicleSettings(
         float restSpeedBlocksPerTick,
         @NotNull SeatSettings seats,
         @NotNull TerrainDefaults terrainDefaults,
-        @NotNull TerrainSampling terrainSampling
+        @NotNull TerrainSampling terrainSampling,
+        @NotNull HudSettings hud
 ) {
 
     public VehicleSettings {
@@ -70,6 +75,7 @@ public record VehicleSettings(
         Objects.requireNonNull(seats, "seats");
         Objects.requireNonNull(terrainDefaults, "terrainDefaults");
         Objects.requireNonNull(terrainSampling, "terrainSampling");
+        Objects.requireNonNull(hud, "hud");
         if (controlPeriodTicks < 1L) {
             // The platform treats any period below one tick as one, so a zero or negative figure does
             // not do what a file saying it would mean — it silently becomes one. Refusing it is what
@@ -119,7 +125,7 @@ public record VehicleSettings(
             @NotNull SeatSettings seats
     ) {
         this(bounds, controlPeriodTicks, maxStepTicks, maxLocalStepBlocks, restSpeedBlocksPerTick,
-                seats, TerrainDefaults.INERT, TerrainSampling.EVERY_STEP);
+                seats, TerrainDefaults.INERT, TerrainSampling.EVERY_STEP, HudSettings.SILENT);
     }
 
     /**
@@ -148,7 +154,39 @@ public record VehicleSettings(
             @NotNull TerrainDefaults terrainDefaults
     ) {
         this(bounds, controlPeriodTicks, maxStepTicks, maxLocalStepBlocks, restSpeedBlocksPerTick,
-                seats, terrainDefaults, TerrainSampling.EVERY_STEP);
+                seats, terrainDefaults, TerrainSampling.EVERY_STEP, HudSettings.SILENT);
+    }
+
+    /**
+     * The bundle in the shape it had before the HUD keys: the same eight arguments, with
+     * {@link HudSettings#SILENT} for the ninth.
+     *
+     * <p>For a caller that describes a whole vehicle layer and has nothing to say about a rider HUD,
+     * which is every caller that existed before one could be sent. The substituted value is the identity
+     * — a server where no vehicle shows an action bar, because nothing could — and it is a shared
+     * constant, so two bundles built this way agree by identity.
+     *
+     * @param bounds                 the ranges a profile is accepted within
+     * @param controlPeriodTicks     ticks between two decisions about where a vehicle is
+     * @param maxStepTicks           longest gap one step will integrate across
+     * @param maxLocalStepBlocks     furthest a single in-place position write may reach
+     * @param restSpeedBlocksPerTick speed below which a coasting vehicle is snapped to a stop
+     * @param seats                  everything the seating layer reads
+     * @param terrainDefaults        the terrain response each kind inherits
+     * @param terrainSampling        how often a vehicle may read the blocks under it
+     */
+    public VehicleSettings(
+            @NotNull VehicleBounds bounds,
+            long controlPeriodTicks,
+            float maxStepTicks,
+            float maxLocalStepBlocks,
+            float restSpeedBlocksPerTick,
+            @NotNull SeatSettings seats,
+            @NotNull TerrainDefaults terrainDefaults,
+            @NotNull TerrainSampling terrainSampling
+    ) {
+        this(bounds, controlPeriodTicks, maxStepTicks, maxLocalStepBlocks, restSpeedBlocksPerTick,
+                seats, terrainDefaults, terrainSampling, HudSettings.SILENT);
     }
 
     private static void requirePositive(float value, String name) {

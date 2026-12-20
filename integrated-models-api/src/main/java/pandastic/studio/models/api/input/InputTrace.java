@@ -48,9 +48,19 @@ public interface InputTrace {
     @NotNull InputState previous();
 
     /**
-     * When this trace was published, on the monotonic clock the capture layer uses.
+     * When this trace was taken, on the monotonic clock the capture layer uses.
      *
      * <p>Only differences against {@link #heldNanos(InputKey)} and the tuning windows are meaningful.
+     *
+     * <p><strong>Not evidence that the player is still there.</strong> A trace handed to a bound handler
+     * is stamped at the publication, and a publication happens only when the input <em>changes</em> — so
+     * an unchanging held key leaves this value where it was, however long the key stays down. Reading it
+     * as "when was this player last seen" is the one mistake this interface invites, and this project
+     * shipped it: a vehicle stopped obeying a rider who was holding two keys perfectly still. Whether a
+     * player is still connected and still in the seat is answered by events, not by this number. A trace
+     * a <em>poller</em> was handed is restamped at the read — see
+     * {@link InputSnapshot#observedAt(long)} — which is what makes {@link #heldNanos(InputKey)} grow for
+     * a key nothing has touched.
      */
     long nowNanos();
 
@@ -59,7 +69,9 @@ public interface InputTrace {
      *
      * <p>Measured from the press to {@link #nowNanos()}, so it does not grow while a trace is held: a
      * consumer that keeps one snapshot for a whole control step sees one duration for that step, which
-     * is what makes a {@link InputCombination#hold} decision reproducible within the step.
+     * is what makes a {@link InputCombination#hold} decision reproducible within the step. Across steps
+     * it does grow, because each poll is restamped at the read; see
+     * {@link InputSnapshot#observedAt(long)}.
      *
      * @param key the key to measure
      * @return the hold duration in nanoseconds, never negative

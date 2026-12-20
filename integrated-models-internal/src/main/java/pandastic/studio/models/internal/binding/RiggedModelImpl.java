@@ -7,8 +7,16 @@ import org.bukkit.entity.Player;
 import pandastic.studio.models.api.binding.BindingOptions;
 import pandastic.studio.models.api.binding.RiggedModel;
 import pandastic.studio.models.api.locomotion.GaitState;
+import pandastic.studio.models.api.model.Model;
 import pandastic.studio.models.api.physics.PhysicsDriver;
+import pandastic.studio.models.api.animation.PoseAnimation;
 import pandastic.studio.models.api.rig.Rig;
+import pandastic.studio.models.internal.animation.PoseAnimationSource;
+import pandastic.studio.models.internal.render.RollableModel;
+import pandastic.studio.models.internal.sim.AnimationHolder;
+import pandastic.studio.models.internal.sim.BoneHoldHolder;
+import pandastic.studio.models.internal.sim.BoneStateSink;
+import pandastic.studio.models.internal.sim.ViewerBoneHoldHolder;
 import pandastic.studio.models.internal.sim.ClipSettingsSource;
 import pandastic.studio.models.internal.sim.ClipStage;
 import pandastic.studio.models.internal.sim.DriverHolder;
@@ -126,8 +134,16 @@ import java.util.function.Consumer;
  * from — it is read on the owning region thread anyway, so the culler gets it for free and never touches
  * the entity itself — and the culler drives {@link #setSimulated(boolean)}, which takes an unseen model's
  * simulation off the loop. See {@link #viewportSink()} for the one thing this does <em>not</em> do.
+ *
+ * <h2>Why it is also a {@link RollableModel}</h2>
+ * Because a rigged model is the only shape of model that <em>can</em> roll. The renderer's whole-model
+ * rotation carries a pitch and a yaw and has no third component, so a roll reaches the client only folded
+ * into the per-bone transforms a bound rig's pose sink writes — which is to say, only here. A caller holds
+ * the published {@link RiggedModel} interface, so the capability is asked for rather than declared on
+ * every model; see {@link RollableModel} for why that is the honest shape.
  */
-public final class RiggedModelImpl implements RiggedModel, CullableModel {
+public final class RiggedModelImpl
+        implements RiggedModel, CullableModel, RollableModel, BoneStateSink {
 
     /**
      * Published by the owning region thread, read by the simulation thread. The seam, and the only
@@ -137,6 +153,53 @@ public final class RiggedModelImpl implements RiggedModel, CullableModel {
 
     /** Who the view layer has decided currently holds this model. The same type the culler drives. */
     private final @NotNull ModelViewport viewport = new ModelViewport();
+
+    /**
+     * What a consumer is holding, published to the simulation thread and read there once per step.
+     *
+     * <h2>Why this one does not go through {@link #control}</h2>
+     * Every other appearance call does, because every other one reaches the renderer, and the renderer
+     * may only be touched from the thread that owns the anchor. A hold reaches the <em>pose</em>: it is
+     * one immutable value the off-tick simulation picks up, and it touches no entity, no tracker and no
+     * world. Routing it through the anchor's scheduler would add a hop, a latency and a dropped call on
+     * a retired anchor in exchange for nothing.
+     *
+     * <p>A field on the model rather than on the simulation, like {@link #driver}, so a hold set between
+     * binding and {@link #spawn()} is in force on the first step and a hold survives the state rebuild a
+     * calibration reload causes.
+     */
+    private final @NotNull BoneHoldHolder holds = new BoneHoldHolder();
+
+    /**
+     * What a consumer is holding <em>for one viewer at a time</em>, published to the render layer.
+     *
+     * <p>{@link #holds}'s sibling, and it does not go through {@link #control} either — same argument,
+     * one volatile write of an immutable value, no entity and no tracker touched. What differs is where
+     * it is read: a per-model hold is read by the off-tick simulation out of this holder, while a
+     * per-viewer hold is read by the <em>emission</em> pass, which is the only layer that can address
+     * one connection. So the value has to be pushed down to the binding after every change, and once
+     * more immediately after a bind — see {@link #publishViewerHolds()} for why both are needed.
+     */
+    private final @NotNull ViewerBoneHoldHolder viewerHolds = new ViewerBoneHoldHolder();
+
+    /**
+     * What a consumer has asked this model to play, published to the simulation thread and drained there
+     * once per step.
+     *
+     * <p>{@link #holds}' third sibling and owned by the model for its stated reason: the holder outlives
+     * every simulation this handle builds, so an animation played between binding and {@link #spawn()} is
+     * in force on the first step and survives the state rebuild a calibration reload causes.
+     *
+     * <p>Created for <strong>every</strong> model, including one bound while nothing was loaded, because
+     * the library is hot-reloadable: a model bound before an operator wrote an animation must be able to
+     * play it after {@code /imreload}. It costs a resting model nothing — the drain returns the same
+     * instance it returned last step and the stage's accumulators are not allocated until something plays,
+     * which is what keeps {@code SimulationStepAllocationTest}'s figure where it is.
+     */
+    private final @NotNull AnimationHolder animations;
+
+    /** Where the loaded animations and the concurrency ceiling are read from, on every {@code play}. */
+    private final @NotNull PoseAnimationSource animationSource;
 
     private final @NotNull Rig rig;
     private final @NotNull UUID uniqueIdentifier = UUID.randomUUID();
@@ -370,7 +433,41 @@ public final class RiggedModelImpl implements RiggedModel, CullableModel {
             @NotNull BindingOptions options,
             @NotNull Consumer<RiggedModelImpl> onStopped
     ) {
+        this(rig, anchor, loop, simulationSettings, bindingSettings, locomotion, clipSettings,
+                PoseAnimationSource.NONE, options, onStopped);
+    }
+
+    /**
+     * @param anchor             where this model is, and the only thing allowed to read it
+     * @param loop               the single off-tick task every simulation is stepped from
+     * @param simulationSettings where the solver, cadence and teleport thresholds come from
+     * @param bindingSettings    where the sampler's period comes from
+     * @param locomotion         the walk cycle for this rig, or one that answers null
+     * @param clipSettings       where the clip thresholds and blend times come from, or {@code null} to
+     *                           leave the model's own clips alone. A rig that names no clips is
+     *                           unaffected either way
+     * @param animations         where the loaded pose animations and the per-model concurrency ceiling
+     *                           are read from. {@link PoseAnimationSource#NONE} is the complete "this
+     *                           server has none" answer: every {@code playPoseAnimation} is then refused
+     *                           by the library lookup, before the ceiling is ever consulted
+     * @param options            what this binding differs about, or {@link BindingOptions#defaults()}
+     * @param onStopped          told once when this model has torn down, whether it ever spawned or not
+     */
+    public RiggedModelImpl(
+            @NotNull Rig rig,
+            @NotNull ModelAnchor anchor,
+            @NotNull SimulationLoop loop,
+            @NotNull SimulationSettingsSource simulationSettings,
+            @NotNull BindingSettingsSource bindingSettings,
+            @NotNull LocomotionStageSource locomotion,
+            @Nullable ClipSettingsSource clipSettings,
+            @NotNull PoseAnimationSource animations,
+            @NotNull BindingOptions options,
+            @NotNull Consumer<RiggedModelImpl> onStopped
+    ) {
         this.clipSettings = clipSettings;
+        this.animationSource = Objects.requireNonNull(animations, "animations");
+        this.animations = new AnimationHolder(this.animationSource::maxConcurrentAnimations);
         this.rig = Objects.requireNonNull(rig, "rig");
         this.anchor = Objects.requireNonNull(anchor, "anchor");
         this.loop = Objects.requireNonNull(loop, "loop");
@@ -443,6 +540,23 @@ public final class RiggedModelImpl implements RiggedModel, CullableModel {
     public void setRotation(float pitchDegrees, float yawDegrees) {
         control(() -> {
             if (this.rendering != null) this.rendering.setRotation(pitchDegrees, yawDegrees);
+        });
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Validated here rather than only at the far end, so a caller that passes a {@code NaN} is told
+     * about it on its own thread instead of having the failure surface inside a deferred control call it
+     * is no longer watching.
+     */
+    @Override
+    public void setBodyRoll(float rollDegrees) {
+        if (!Float.isFinite(rollDegrees)) {
+            throw new IllegalArgumentException("Body roll must be finite, got " + rollDegrees);
+        }
+        control(() -> {
+            if (this.rendering != null) this.rendering.setBodyRoll(rollDegrees);
         });
     }
 
@@ -530,6 +644,154 @@ public final class RiggedModelImpl implements RiggedModel, CullableModel {
         });
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Validated here rather than only at the far end, for the same reason
+     * {@link #setBodyRoll(float)} is: a caller passing a {@code NaN} is told about it on its own thread
+     * instead of having a bone quietly vanish three layers away.
+     *
+     * <p>Refused once this handle has stopped, because a hold published into a holder nothing reads
+     * would be a method that accepts a value and discards it — and answering {@code true} to that is the
+     * defect this whole seam exists to remove. Honoured before {@link #spawn()}, where it is not: the
+     * holder outlives the simulation, so the angle is already in force on the first step.
+     */
+    @Override
+    public boolean holdBoneRotation(
+            @NotNull String boneName,
+            float pitchDegrees,
+            float yawDegrees,
+            float rollDegrees
+    ) {
+        // Model's, not RiggedModel's: a static interface method is not inherited by a subinterface.
+        Model.requireFiniteRotation(boneName, pitchDegrees, yawDegrees, rollDegrees);
+        final int bone = holdable(boneName);
+        if (bone < 0) {
+            return false;
+        }
+        this.holds.hold(bone, pitchDegrees, yawDegrees, rollDegrees);
+        return true;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Not gated on whether this handle has stopped, unlike the hold. Letting go has to work from
+     * anywhere at any time, and a hold that was in force on a model that has since stopped is still a
+     * hold the caller is entitled to drop.
+     */
+    @Override
+    public boolean releaseBoneRotation(@NotNull String boneName) {
+        final int bone = this.rig.indexOf(boneName).orElse(-1);
+        return bone >= 0 && this.holds.release(bone);
+    }
+
+    @Override
+    public int releaseAllBoneRotations() {
+        return this.holds.releaseAll();
+    }
+
+    @Override
+    public boolean isBoneRotationHeld(@NotNull String boneName) {
+        final int bone = this.rig.indexOf(boneName).orElse(-1);
+        return bone >= 0 && this.holds.isHeld(bone);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Refused once this handle has stopped, and honoured before {@link #spawn()}, exactly as the
+     * per-model hold is and for the same two reasons: a value published into something nothing reads is
+     * a method that accepts an angle and discards it, while the holder outlives the binding so an angle
+     * set before a deferred spawn is in force on the first emission.
+     */
+    @Override
+    public boolean holdBoneRotation(
+            @NotNull Player viewer,
+            @NotNull String boneName,
+            float pitchDegrees,
+            float yawDegrees,
+            float rollDegrees
+    ) {
+        Model.requireFiniteRotation(boneName, pitchDegrees, yawDegrees, rollDegrees);
+        final int bone = holdable(boneName);
+        if (bone < 0) {
+            return false;
+        }
+        // Published even when nothing changed, because "nothing changed" is answered by identity inside
+        // the holder: an unchanged angle leaves the same instance in place, and pushing that same
+        // instance down is what the render layer's own identity comparison then sees as no change.
+        if (this.viewerHolds.hold(viewer.getUniqueId(), bone, pitchDegrees, yawDegrees, rollDegrees)) {
+            publishViewerHolds();
+        }
+        return true;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Not gated on whether this handle has stopped, like the per-model release: letting go has to
+     * work from anywhere at any time.
+     */
+    @Override
+    public boolean releaseBoneRotation(@NotNull Player viewer, @NotNull String boneName) {
+        final int bone = this.rig.indexOf(boneName).orElse(-1);
+        if (bone < 0 || !this.viewerHolds.release(viewer.getUniqueId(), bone)) {
+            return false;
+        }
+        publishViewerHolds();
+        return true;
+    }
+
+    @Override
+    public int releaseAllBoneRotations(@NotNull Player viewer) {
+        final int released = this.viewerHolds.forget(viewer.getUniqueId());
+        if (released > 0) {
+            publishViewerHolds();
+        }
+        return released;
+    }
+
+    @Override
+    public boolean isBoneRotationHeld(@NotNull Player viewer, @NotNull String boneName) {
+        final int bone = this.rig.indexOf(boneName).orElse(-1);
+        return bone >= 0 && this.viewerHolds.isHeld(viewer.getUniqueId(), bone);
+    }
+
+    /**
+     * Pushes the per-viewer holds down to the render binding.
+     *
+     * <p>Called after every change and once more right after a bind. Both are necessary and for
+     * different reasons: the render layer keeps the value in a volatile of its own rather than reading
+     * this holder, so a change made after binding has to be pushed; and a binding created <em>after</em>
+     * holds were already set starts out knowing nothing, so the post-bind push is what makes a hold set
+     * before a deferred {@code spawn()} take effect.
+     *
+     * <p>Deliberately not routed through {@link #control}: it is one volatile write of an immutable
+     * value and touches no entity, no tracker and no world, so a hop onto the anchor's thread would buy
+     * latency and a dropped call on a retired anchor in exchange for nothing. Reads {@code rendering}
+     * under the monitor the control path uses, so it cannot see a half-assigned binding.
+     */
+    private synchronized void publishViewerHolds() {
+        if (this.rendering != null) {
+            this.rendering.viewerHolds(this.viewerHolds.current());
+        }
+    }
+
+    /**
+     * The pose index of {@code boneName}, or {@code -1} if this model cannot hold it.
+     *
+     * <p>Two ways to be unable to: the rig declares no such bone, or this handle has stopped. Neither
+     * throws — a consumer holding the same bone on every model it owns should not have to ask each one
+     * what it is; see {@link pandastic.studio.models.api.model.Model#holdBoneRotation}.
+     */
+    private int holdable(@NotNull String boneName) {
+        if (isStopped()) {
+            return -1;
+        }
+        return this.rig.indexOf(boneName).orElse(-1);
+    }
+
     @Override
     public synchronized @NotNull java.util.Set<String> getAnimationNames() {
         return this.alive && this.rendering != null
@@ -560,6 +822,89 @@ public final class RiggedModelImpl implements RiggedModel, CullableModel {
         return controlResult(() ->
                 this.rendering != null
                         && this.rendering.replaceAnimation(targetAnimation, newAnimation));
+    }
+
+    // ------------------------------------------------------------------ pose animations
+    //
+    // The other animation vocabulary, and the one this plugin owns. Everything above names a clip inside
+    // somebody else's .bbmodel and is played by the renderer; everything below names an animations/*.yml
+    // file and is written into the same Pose the gait, the holds and the physics write. Deliberately not
+    // routed through control(..): a play is one compare-and-set of an immutable value, touching no entity,
+    // no tracker and no world, so a hop onto the anchor's thread would buy latency and a dropped call on a
+    // retired anchor in exchange for nothing. The per-viewer hold's own argument.
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Answers {@link PoseAnimation#UNKNOWN_LENGTH_TICKS} for a name nothing is loaded under, and the
+     * file's own duration for a name that is — <strong>whether or not this handle has spawned</strong>.
+     * That is not an accident of where the field lives: a duration is a fact about a file the server read,
+     * not about a renderer handle, so a caller validating a profile against a model it has only just bound
+     * gets a real answer rather than an empty one. {@code BossRuntime.requireAnimationsExist} is the caller
+     * that needs it.
+     */
+    @Override
+    public int poseAnimationLengthTicks(@NotNull String name) {
+        return this.animationSource.library().lengthTicks(name);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>A fact about a file, like the length, and answerable before {@link #spawn()} for the same reason.
+     */
+    @Override
+    public boolean isPoseAnimationLooping(@NotNull String name) {
+        return this.animationSource.library().isLooping(name);
+    }
+
+    @Override
+    public boolean playPoseAnimation(@NotNull String name) {
+        final PoseAnimation animation = playable(name);
+        return animation != null && this.animations.play(animation);
+    }
+
+    @Override
+    public boolean playPoseAnimation(@NotNull String name, int priority) {
+        final PoseAnimation animation = playable(name);
+        return animation != null && this.animations.play(animation, priority);
+    }
+
+    /**
+     * The animation {@code name} denotes, or {@code null} if this model cannot play it.
+     *
+     * <p>Two ways to be unable to, and they are {@link #holdable(String)}'s two: nothing is loaded under
+     * the name, or this handle has stopped. Refused once stopped because publishing into a holder nothing
+     * will ever read is a method that accepts an instruction and discards it — and answering {@code true}
+     * to that is the defect the whole seam exists to remove. Honoured <em>before</em> {@link #spawn()},
+     * where it is not: the holder outlives the simulation, so the animation is already playing on the
+     * first step.
+     */
+    private @Nullable PoseAnimation playable(@NotNull String name) {
+        if (isStopped()) {
+            return null;
+        }
+        return this.animationSource.library().get(name).orElse(null);
+    }
+
+    @Override
+    public boolean stopPoseAnimation(@NotNull String name) {
+        return this.animations.stop(name);
+    }
+
+    @Override
+    public int stopAllPoseAnimations() {
+        return this.animations.stopAll();
+    }
+
+    @Override
+    public boolean isPoseAnimationPlaying(@NotNull String name) {
+        return this.animations.isPlaying(name);
+    }
+
+    @Override
+    public @NotNull java.util.Set<String> playingPoseAnimations() {
+        return this.animations.playing();
     }
 
     @Override
@@ -644,9 +989,17 @@ public final class RiggedModelImpl implements RiggedModel, CullableModel {
             // chosen rather than measured, so where there is a choice the clip wins — and running the
             // two together would be two walk cycles at once on the same bones, in different phases.
             // Physics is unaffected: it adds secondary motion on top of either.
+            //
+            // The animation holder and this model itself go in beside the hold holder. The holder is this
+            // model's own, so an animation played before this spawn is already live on the first step; and
+            // `this` is the stepped channels' sink because RiggedModelImpl's own setBoneGlow and
+            // setBoneVisible are exactly BoneStateSink's two operations and already perform the hop onto
+            // the owner's thread through control(..), which is the dispatch that interface requires of an
+            // implementation and declines to perform itself.
             final ModelSimulation built = new ModelSimulation(
                     this.rig, this.simulationSettings, opened.sink(), this.driver,
-                    clipStage != null ? null : this.locomotion.stageFor(this.rig));
+                    clipStage != null ? null : this.locomotion.stageFor(this.rig),
+                    this.holds, this.animations, this);
 
             // Visible to the sampler from here on, which is why both are set before anything is
             // scheduled.
@@ -663,6 +1016,10 @@ public final class RiggedModelImpl implements RiggedModel, CullableModel {
             }
 
             this.rendering = opened;
+            // After the field, so the push below finds it. A per-viewer hold set between binding and
+            // this spawn is otherwise lost: unlike the per-model holder, which the simulation reads by
+            // reference, the render layer keeps its own copy.
+            opened.viewerHolds(this.viewerHolds.current());
             this.registration = registered;
             this.samplerTask = scheduled;
             this.scheduledPeriodTicks = periodTicks;
@@ -750,6 +1107,12 @@ public final class RiggedModelImpl implements RiggedModel, CullableModel {
         // detach-then-release below is what takes the model off the client, which ends the clip with it.
         this.clips = null;
         this.driver.reset();
+        // Published as stopped rather than left standing. Nothing will ever drain these instructions —
+        // the stepper came off the loop above — but AnimationRequests answers from the projection, so a
+        // despawned model reports an empty playingPoseAnimations() and denies isPoseAnimationPlaying,
+        // which is the only answer consistent with isSpawned() being false. The alternative is a handle
+        // that is gone still claiming to be mid-swing.
+        this.animations.stopAll();
 
         // 3. and 4. Stop writing, then release.
         final RenderBinding opened = this.rendering;
@@ -945,6 +1308,16 @@ public final class RiggedModelImpl implements RiggedModel, CullableModel {
      */
     public @NotNull DriverHolder driver() {
         return this.driver;
+    }
+
+    /**
+     * Where a consumer's held bone rotations are published.
+     *
+     * <p>The same holder {@link #simulation()} reads, by construction — and the one that outlives it, so
+     * this is also where a hold set before the model spawned is waiting.
+     */
+    public @NotNull BoneHoldHolder holds() {
+        return this.holds;
     }
 
     /** Whether this handle has torn down and can no longer spawn. */

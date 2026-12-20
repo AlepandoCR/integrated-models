@@ -1,0 +1,142 @@
+# A boss attack: krampus raises his right arm, brings it down, and recovers.
+#
+# Written against rigs/krampus.yml, which is the right target for a hand-authored animation and the
+# only one in this repository that is: the model ships ZERO clips, so no bone is `animation-owned`
+# and nothing competes for any of them. Every other rig here (deer, moose, penguin, …) marks most of
+# its bones `animation-owned` and relies on the renderer's own clips, which under the default
+# `renderer` policy means a pose animation on those bones is computed and discarded. Run this tool
+# against such a rig and it says so, by bone, which is the point.
+#
+# ======================= THE ONE DECISION TO READ FIRST =======================
+# The three arm bones are `blend: replace` and the body is `blend: add`, and that is not a style
+# choice — it is the difference between the attack working and the attack being an offset from a
+# walk. krampus has a LIVE GAIT (rigs/krampus.yml declares the whole role table), and the gait writes
+# its bones ABSOLUTELY, as the base pose, before this layer runs. So:
+#
+#   replace — this animation owns the bone's base pose while it plays. The stride on that limb stops
+#             and the authored angle is the angle. Right for a limb that is performing the attack.
+#   add     — the authored angle is added to whatever the stride left there. Right for a lean, a
+#             breath, a flinch: motion that should ride on top of walking rather than cancel it.
+#
+# The tool reports the `body` track's `add` as a warning. That warning is EXPECTED and has been acted
+# on: a boss that leans into a swing while still walking is exactly what `add` is for, and the
+# warning exists because the tool cannot tell an overlay from a pose and the author can.
+#
+# Physics is NOT suspended on any of these bones. That is the feature's whole reason for existing —
+# the arm swinging is what makes `right_arm_clothing`, `right_fingers`, the beard and both skirts
+# swing with it, because the solver reads a bone's ancestors' pose rotations to decide how far it was
+# carried. A bone HOLD suspends physics; an animation does not. See docs/pose-animations.md § 2.
+
+name: slam
+rig: krampus
+model: krampus
+
+# 44 ticks, 2.2 seconds. The last keyframe is at t=44 as well, so nothing holds and no duration key
+# would be needed — it is stated so a reader does not have to scan every track to find the end.
+duration: 44
+loop: false
+priority: 20
+
+# Blends in over 3 ticks so the arm does not teleport into its wind-up from whatever the stride left
+# it at, and OUT over 4 so it does not teleport back out.
+#
+# The blend-out is here because the visualiser refused the first version of this file, which had
+# `blend-out-ticks: 0` and a comment claiming the hand-off was already continuous because every
+# `replace` track ends at exactly zero. That claim is wrong, and the warning is what showed it: a
+# `replace` track writes the bone ABSOLUTELY, so what it hands back to on retirement is the base pose
+# — the gait — and the gait is not at zero. Ending at zero hands back to a walking arm in one step.
+# Only a blend-out fades the contribution toward the base, and for the `add` tracks below, whose
+# tails are already at zero, it costs nothing at all.
+blend-in-ticks: 3
+blend-out-ticks: 4
+
+tracks:
+
+  # ---- the arm that does the work -------------------------------------------------------------
+  # Gait roles right_upper_arm/right_forearm/right_hand, so all three must be `replace`.
+  # Each is a little behind the one above it, which is what reads as a whip rather than as a plank.
+  right_arm:
+    blend: replace
+    rotate:
+      - { t: 0,  pitch: 0 }
+      - { t: 14, pitch: 78,  ease: ease-out }      # wind up, held at the top
+      - { t: 18, pitch: 86 }
+      - { t: 24, pitch: -52, ease: ease-in }       # the strike: 138 degrees over 6 ticks
+      - { t: 30, pitch: -34, ease: ease-out }      # settle out of the follow-through
+      - { t: 44, pitch: 0,   ease: ease-in-out }   # back to the gait, at exactly zero
+
+  right_forearm:
+    blend: replace
+    rotate:
+      - { t: 0,  pitch: 0 }
+      - { t: 14, pitch: 34, ease: ease-out }
+      - { t: 20, pitch: 52 }
+      - { t: 26, pitch: -44, ease: ease-in }
+      - { t: 32, pitch: -20, ease: ease-out }
+      - { t: 44, pitch: 0,   ease: ease-in-out }
+
+  right_hand:
+    blend: replace
+    rotate:
+      - { t: 0,  pitch: 0 }
+      - { t: 16, pitch: 24, ease: ease-out }
+      - { t: 26, pitch: -30, ease: ease-in }
+      - { t: 44, pitch: 0,   ease: ease-in-out }
+    # A scale is a MULTIPLIER on the bone's bind scale and it is applied about the bone's own pivot,
+    # so it respects the pivot by construction and moves nothing. Note it does NOT move the bone's
+    # children: `right_fingers` keeps its authored offset while the hand grows, because a child's
+    # position is composed from the rest skeleton. A punch, not a limb that lengthens.
+    scale:
+      - { t: 0,  value: 1 }
+      - { t: 22, value: 1 }
+      - { t: 26, value: 1.3, ease: ease-out }
+      - { t: 34, value: 1,   ease: ease-in-out }
+    # Stepped: a renderer state change, one update per transition, never interpolated. THE CLEAR IS
+    # AN UNDO on the shipped backend — BetterModel offers `previousTint()` and nothing else — so this
+    # channel is the one that needs engine work before it is correct. See docs/pose-animations.md § 6.
+    tint:
+      - { t: 0,  value: none }
+      - { t: 25, value: "#ff5a2b" }
+      - { t: 34, value: none }
+
+  # ---- the charge --------------------------------------------------------------------------
+  # Glow ON during the wind-up and OFF after the strike. Two updates for the whole attack, not two a
+  # second: a stepped channel fires on a transition and nowhere else. Glow-off is verified to reach
+  # the wire on this path — `TrackerUpdateAction.glow(false)` maps to `Glow.FALSE` and assigns
+  # `display.glow(false)` — so this channel needed no fix. See docs/pose-animations.md § 6.
+  right_fingers:
+    glow:
+      - { t: 0,  value: false }
+      - { t: 12, value: true }
+      - { t: 28, value: false }
+
+  # ---- the counterweight ----------------------------------------------------------------------
+  # `arms` carries both arms and is NOT a gait bone, so a small twist here is free of the gait
+  # question entirely and swings the whole upper body's cloth.
+  arms:
+    blend: add
+    rotate:
+      - { t: 0,  yaw: 0 }
+      - { t: 16, yaw: 9,  ease: ease-out }
+      - { t: 26, yaw: -6, ease: ease-in }
+      - { t: 44, yaw: 0,  ease: ease-in-out }
+
+  # ---- the lean ---------------------------------------------------------------------------------
+  # `add` on a gait bone, which is where the expected warning comes from. See the header.
+  body:
+    blend: add
+    rotate:
+      - { t: 0,  pitch: 0 }
+      - { t: 14, pitch: -6, ease: ease-out }       # rock back with the wind-up
+      - { t: 24, pitch: 11, ease: ease-in }        # drive forward through the strike
+      - { t: 32, pitch: 4,  ease: ease-out }
+      - { t: 44, pitch: 0,  ease: ease-in-out }
+
+  # The head follows the hand down and comes back up. `add` for the same reason the body is.
+  head:
+    blend: add
+    rotate:
+      - { t: 0,  pitch: 0 }
+      - { t: 14, pitch: -8, ease: ease-out }
+      - { t: 26, pitch: 14, ease: ease-in }
+      - { t: 44, pitch: 0,  ease: ease-in-out }

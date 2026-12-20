@@ -39,6 +39,36 @@ public interface BrainInstallation {
     boolean isInstalled();
 
     /**
+     * Fires the stop callback of every behaviour this brain currently has running, and leaves the brain
+     * installed.
+     *
+     * <h2>Why a pause needs this and a flag would not do</h2>
+     * A behaviour's run is measured against the world's <em>game time</em> rather than against a counter
+     * the plugin advances — which was the right decision for its own reason, because a creature in an
+     * unloaded chunk stops ticking and a counter would make a five-second behaviour last five seconds of
+     * <em>ticking</em>. The consequence is that a behaviour which was running when a hold began resumes
+     * believing it has been running for the whole hold, and is stopped on the first tick back whatever its
+     * own continuation test says. So the hold ends them on the way in instead, through the api's own stop
+     * path — which {@code AiBehaviour.stop} already promises is the only place a behaviour can rely on
+     * being told it is finished.
+     *
+     * <p>The alternative, refused: compensating each control's start instant by the length of the hold. It
+     * would have to reach every control in the adapter, and it would leave a behaviour that was mid-swing
+     * resuming mid-swing against a player who walked away during the dialog — a boss that hits somebody
+     * for having read the explanation.
+     *
+     * <h2>What it is not</h2>
+     * Not an uninstall: the brain stays installed, the memories stay as they are, and nothing is restarted
+     * here. The brain's own next tick starts whatever wants to start, which is the only correct way to
+     * resume — an implementation that restarted them itself would be choosing the activity instead of
+     * letting the brain choose it.
+     *
+     * <p>Idempotent: a second call finds nothing running. Owning-thread only, for the class
+     * documentation's reason — a stop callback runs a plan's own body against a live creature.
+     */
+    void stopRunningBehaviours();
+
+    /**
      * Stops the running behaviours and restores the creature's own brain.
      *
      * <p>Idempotent. Owning-thread only; see the class documentation.

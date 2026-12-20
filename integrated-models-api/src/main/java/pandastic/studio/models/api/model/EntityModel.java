@@ -33,13 +33,27 @@ import java.util.Optional;
  *       from any other dispatcher.</li>
  * </ul>
  *
- * <h2>The appearance surface is the decorator's</h2>
+ * <h2>The appearance surface is the decorator's, and since 2.1.0 all of it is</h2>
  * {@link Model}'s appearance setters are implemented here by routing each one to the matching
  * {@link ModelDecorator} operation, so {@code model.setGlint(true)} and
- * {@code model.getDecorator().setEnchantmentGlint(true)} are the same call. The four that the decorator
- * does not express — clearing a tint, whole-model visibility and the two per-bone operations — keep
- * {@link Model}'s no-op default, because the component path has no way to say them and silently doing
- * nothing is what every other kind that cannot express an operation does.
+ * {@code model.getDecorator().setEnchantmentGlint(true)} are the same call. <strong>Every one of them is
+ * routed</strong>: the whole-model ten, clearing a tint, whole-model visibility and all four per-bone
+ * operations.
+ *
+ * <p>Six of those were not, until 2.1.0, and the consequence is worth recording because nothing reported
+ * it. {@code clearTint}, {@code setVisible}, {@code setBoneVisible}, {@code setBoneTint},
+ * {@code clearBoneTint} and {@code setBoneGlow} were left at {@link Model}'s no-op default on the stated
+ * grounds that the decorator could not express them — which was true, and was a reason to give the
+ * decorator the operations rather than a reason to discard the call. A consumer asking a component-API
+ * model to take an outline off one bone got silence: no effect, no refusal, and no way to tell that from
+ * a renderer that had ignored it. {@link Model}'s "a kind that cannot express an operation ignores it"
+ * rule is about kinds that genuinely cannot — a vehicle's whole-model rotation, a decoration's — and a
+ * missing link in a chain is not one of those.
+ *
+ * <p>Two of the routings rename, and both renames are historical: {@code setGlow} reaches
+ * {@code setGlowing} and {@code setGlint} reaches {@code setEnchantmentGlint}. {@code setBoneGlow}
+ * therefore reaches {@code setBoneGlowing}, following its own namesake on each side; see
+ * {@link ModelDecorator}.
  */
 public interface EntityModel<BaseEntityType extends Entity>
         extends Model, TickerController<ScheduledTask> {
@@ -162,5 +176,42 @@ public interface EntityModel<BaseEntityType extends Entity>
     @Override
     default void setViewRange(float blocks) {
         getDecorator().setViewRange(blocks);
+    }
+
+    @Override
+    default void clearTint() {
+        getDecorator().clearTint();
+    }
+
+    @Override
+    default void setVisible(boolean visible) {
+        getDecorator().setVisible(visible);
+    }
+
+    @Override
+    default void setBoneVisible(@NotNull String boneName, boolean visible) {
+        getDecorator().setBoneVisible(boneName, visible);
+    }
+
+    @Override
+    default void setBoneTint(@NotNull String boneName, int rgb) {
+        getDecorator().setBoneTint(boneName, rgb);
+    }
+
+    @Override
+    default void clearBoneTint(@NotNull String boneName) {
+        getDecorator().clearBoneTint(boneName);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Reaches {@link ModelDecorator#setBoneGlowing}, which is the same operation under the name that
+     * interface uses for it. {@code false} travels verbatim and is an assignment rather than an undo, so
+     * one call turns an outline off however many turned it on.
+     */
+    @Override
+    default void setBoneGlow(@NotNull String boneName, boolean glow) {
+        getDecorator().setBoneGlowing(boneName, glow);
     }
 }

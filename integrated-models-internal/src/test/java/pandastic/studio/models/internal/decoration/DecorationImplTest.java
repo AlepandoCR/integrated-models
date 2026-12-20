@@ -538,6 +538,146 @@ class DecorationImplTest {
         assertSame(decoration.driver(), decoration.simulation().driver());
     }
 
+    // ------------------------------------------------------------------ appearance
+
+    @Test
+    void theWholeAppearanceVocabularyReachesTheRenderingWithItsArguments() {
+        // Until 2.1.0 this class implemented none of it, so every one of these was Model's empty
+        // default: decoration.setGlow(false) did nothing, said nothing, and had no workaround, while
+        // the backend adapter behind the seam was fully wired and therefore unreachable code. Thirteen
+        // calls in one assertion because the defect was "all of them" rather than any one of them.
+        final DecorationImpl decoration = decoration();
+        decoration.spawn();
+
+        decoration.setScale(2.5F);
+        decoration.setTint(0x112233);
+        decoration.clearTint();
+        decoration.setGlow(true);
+        decoration.setGlowColor(0x445566);
+        decoration.setGlint(true);
+        decoration.setBrightness(7, 9);
+        decoration.setViewRange(3.5F);
+        decoration.setVisible(false);
+        decoration.setBoneVisible("hair", false);
+        decoration.setBoneTint("hair", 0x778899);
+        decoration.clearBoneTint("hair");
+        decoration.setBoneGlow("hair", true);
+
+        assertEquals(
+                List.of("setScale(2.5)", "setTint(112233)", "clearTint()", "setGlow(true)",
+                        "setGlowColor(445566)", "setGlint(true)", "setBrightness(7,9)",
+                        "setViewRange(3.5)", "setVisible(false)", "setBoneVisible(hair,false)",
+                        "setBoneTint(hair,778899)", "clearBoneTint(hair)", "setBoneGlow(hair,true)"),
+                this.anchor.rendering().appearance());
+    }
+
+    @Test
+    void turningGlowOffReachesTheRenderingAsOffRatherThanAsACall() {
+        // Both directions, and the false half is the one that matters: a chain that hard-coded true
+        // passes a test that only ever asks for true, which is how the boolean went unexamined
+        // everywhere at once.
+        final DecorationImpl decoration = decoration();
+        decoration.spawn();
+
+        decoration.setGlow(true);
+        decoration.setGlow(false);
+        decoration.setBoneGlow("hair", true);
+        decoration.setBoneGlow("hair", false);
+
+        assertEquals(
+                List.of("setGlow(true)", "setGlow(false)", "setBoneGlow(hair,true)",
+                        "setBoneGlow(hair,false)"),
+                this.anchor.rendering().appearance());
+    }
+
+    @Test
+    void anAppearanceCallFromAnotherRegionIsDeferredRatherThanDropped() {
+        // The reason this class ignored the vocabulary for so long is in its own field comment: these
+        // reach the renderer, which may only be touched from the thread that owns the anchor. So they
+        // go through the hop, and the hop asks about the placement the decoration holds now — a
+        // decoration can be moved between regions, so an answer captured earlier would be about the
+        // wrong one for exactly as long as a move took.
+        final DecorationImpl decoration = decoration();
+        decoration.spawn();
+        this.anchor.owned(false);
+
+        decoration.setBoneGlow("hair", false);
+
+        assertAll(
+                () -> assertEquals(List.of(), this.anchor.rendering().appearance(),
+                        "it must not be applied off the thread that owns the placement"),
+                () -> assertEquals(1, this.anchor.pendingSubmissions()));
+
+        this.anchor.runSubmitted();
+
+        assertEquals(List.of("setBoneGlow(hair,false)"), this.anchor.rendering().appearance());
+    }
+
+    @Test
+    void aDeferredAppearanceCallThatArrivesAfterTheTeardownIsDropped() {
+        // The window the hop opens, and the reason the deferred body re-reads the rendering instead of
+        // closing over the one resolved before the submit: a teardown landing in between would have the
+        // call write a display field through a released tracker, on the owning thread, with nothing
+        // naming it. Here the despawn is itself deferred, so both land in one drain and the ordering is
+        // the real one rather than an arranged one.
+        final DecorationImpl decoration = decoration();
+        decoration.spawn();
+        this.anchor.owned(false);
+
+        decoration.setBoneGlow("hair", false);
+        decoration.despawn();
+        this.anchor.runSubmitted();
+
+        assertAll(
+                () -> assertEquals(List.of(), this.anchor.rendering().appearance(),
+                        "a call that arrives after the release must reach nothing"),
+                () -> assertTrue(this.anchor.rendering().isClosed(),
+                        "and the release itself still has to have happened"));
+    }
+
+    @Test
+    void anAppearanceCallBeforeTheSpawnIsSwallowedRatherThanRefused() {
+        // Model's documented rule for an operation a model cannot currently express. "Bind, configure,
+        // spawn" is a reasonable order for a caller to try and it cannot usefully be ordered from
+        // another thread, so throwing would make a correct caller look wrong.
+        final DecorationImpl decoration = decoration();
+
+        decoration.setGlow(false);
+        decoration.setBoneGlow("hair", false);
+
+        assertNull(this.anchor.rendering(), "nothing was opened, so there was nothing to recolour");
+    }
+
+    @Test
+    void anAppearanceCallAfterTheTeardownNeverReachesAReleasedTracker() {
+        // The half that is not merely tidy: the tracker is released, and writing a display field
+        // through a released one is the failure the detach-then-close ordering exists to prevent.
+        final DecorationImpl decoration = decoration();
+        decoration.spawn();
+        decoration.despawn();
+
+        decoration.setGlow(false);
+        decoration.setBoneGlow("hair", false);
+
+        assertEquals(List.of(), this.anchor.rendering().appearance());
+    }
+
+    @Test
+    void theRotationIsThePlacementsAndTheCallIsADocumentedNoOp() {
+        // The one member of the vocabulary a decoration genuinely cannot express. The renderer reads a
+        // dummy tracker's rotation straight off its location — the constructor installs
+        // `rotation(() -> new ModelRotation(location.pitch(), location.yaw()))` — so the placement is
+        // already the single writer, and a value set from outside would be undone by the next moveTo,
+        // including a move to the position it is already standing at.
+        final DecorationImpl decoration = decoration();
+        decoration.spawn();
+
+        decoration.setRotation(10F, 20F);
+
+        assertEquals(List.of(), this.anchor.rendering().appearance(),
+                "a decoration must not hand its rotation to anything but its placement");
+    }
+
     // ------------------------------------------------- the published interface's own defaults
 
     @Test

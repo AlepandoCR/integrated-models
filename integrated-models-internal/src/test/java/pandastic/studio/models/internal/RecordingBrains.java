@@ -156,6 +156,11 @@ final class RecordingBrains implements BrainBridge {
         }
 
         @Override
+        public void stopRunningBehaviours() {
+            RecordingBrains.this.journal.record("ai-stop-behaviours");
+        }
+
+        @Override
         public void uninstall() {
             if (!this.installed) {
                 return;
@@ -257,6 +262,23 @@ final class RecordingBrains implements BrainBridge {
         @Override
         public @NotNull List<Player> playersWithin(double radiusBlocks) {
             return List.of();
+        }
+
+        @Override
+        public boolean moveTo(@NotNull AiPoint destination, double speedMultiplier) {
+            RecordingBrains.this.journal.record("ai-move");
+            return true;
+        }
+
+        @Override
+        public boolean stopMoving() {
+            RecordingBrains.this.journal.record("ai-stop-move");
+            return false;
+        }
+
+        @Override
+        public void lookAt(@NotNull AiPoint target) {
+            RecordingBrains.this.journal.record("ai-look");
         }
 
         @Override

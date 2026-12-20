@@ -46,6 +46,17 @@ import java.util.Objects;
  * until the player next moves — the client only sends a movement packet when the movement changes, so
  * "the next publication" can be a long time coming.
  *
+ * <h2>A publication is a change, so its timestamp is not a heartbeat</h2>
+ * {@link #held(int, long)} returns {@code null} and publishes nothing when the folded state equals the
+ * one already published, which is what makes two capture sources seeing the same movement cost one
+ * comparison. The consequence is the thing to remember: {@code published.nowNanos()} is the instant the
+ * input last <strong>changed</strong>, and a key held down for a minute leaves it a minute behind. For
+ * the whole 1.x line the controller read that figure as "how long since this player was last seen" and
+ * substituted an idle snapshot past a configured window — so a rider holding forward and left lost
+ * every control a second and a half in and got them all back together the moment they pressed anything
+ * else. There is no window now, and nothing may be derived from this timestamp except how long ago the
+ * input changed.
+ *
  * <h2>Last writer wins</h2>
  * A snapshot is a state, not an event queue. Two observations of the same player between two control
  * steps leave the later one published and the earlier one of no interest, because a control step wants
@@ -167,8 +178,11 @@ public final class InputTrack {
      */
     public @NotNull InputSnapshot current(long nowNanos, long pulseVisibilityNanos) {
         final InputSnapshot snapshot = this.published;
+        // The one age comparison in the layer, and the only one that is sound: a momentary bit is dated
+        // by the click that published it, so the publication time *is* the click time. A held bit is
+        // dated by the last change, which is why nothing here measures one of those against a window.
         if (snapshot.state().actionBits() == 0
-                || !snapshot.isStale(nowNanos, pulseVisibilityNanos)) {
+                || nowNanos - snapshot.nowNanos() <= pulseVisibilityNanos) {
             return snapshot;
         }
         return clearPulses(nowNanos);

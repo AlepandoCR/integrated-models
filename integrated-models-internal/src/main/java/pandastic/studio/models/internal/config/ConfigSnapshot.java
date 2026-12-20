@@ -3,6 +3,7 @@ package pandastic.studio.models.internal.config;
 import org.jetbrains.annotations.Contract;
 import org.jetbrains.annotations.NotNull;
 import pandastic.studio.models.api.ai.AiBounds;
+import pandastic.studio.models.api.animation.PoseAnimationBounds;
 import pandastic.studio.models.api.locomotion.BindingBounds;
 import pandastic.studio.models.api.locomotion.GaitTuning;
 import pandastic.studio.models.api.math.IkTolerance;
@@ -14,7 +15,7 @@ import pandastic.studio.models.api.rig.ProfileDefaults;
 import pandastic.studio.models.api.rig.RigBounds;
 import pandastic.studio.models.api.rig.SeatBounds;
 import pandastic.studio.models.api.vehicle.VehicleBounds;
-import pandastic.studio.models.internal.render.AnimationOwnership;
+import pandastic.studio.models.api.rig.AnimationOwnership;
 import pandastic.studio.models.internal.rig.RigDiagnostic;
 
 /**
@@ -97,6 +98,20 @@ import pandastic.studio.models.internal.rig.RigDiagnostic;
  *                      settings source hands this straight through, so the object one observation's
  *                      dispatch reads is this one and its identity is stable for as long as the
  *                      configuration behind it is
+ * @param boss          how much of a fight one boss may be, and what this plugin may spend running it.
+ *                      The seventh component that is a value type from another internal package, and
+ *                      carried whole for the reason {@code view}, {@code binding}, {@code clips} and
+ *                      {@code input} are: the boss layer's settings source hands it straight through, so
+ *                      the object one step and one hit read is this one. Note it <em>contains</em> the api
+ *                      bounds rather than sitting beside them, unlike every other bounds in this record —
+ *                      because the boss layer reads the ceilings and the operating values together, once
+ *                      per step, and two components would be two volatile reads for one decision
+ * @param animationBounds the limits a hand-authored pose animation is loaded within. Beside
+ *                      {@code animation} rather than inside it, which is {@code rigBounds}/{@code rig}'s
+ *                      arrangement and deliberately not {@code boss}'s: the loader is handed the bounds
+ *                      for one bounded read and the stage reads the rest once per step, so the two halves
+ *                      have two consumers rather than one
+ * @param animation     the values of {@code animation.yml} that no api type carries
  */
 public record ConfigSnapshot(
         long revision,
@@ -124,7 +139,10 @@ public record ConfigSnapshot(
         @NotNull pandastic.studio.models.internal.binding.BindingSettings binding,
         @NotNull pandastic.studio.models.internal.command.CommandSettings command,
         @NotNull pandastic.studio.models.internal.sim.ClipSettings clips,
-        @NotNull pandastic.studio.models.internal.input.InputSettings input
+        @NotNull pandastic.studio.models.internal.input.InputSettings input,
+        @NotNull pandastic.studio.models.internal.boss.BossSettings boss,
+        @NotNull PoseAnimationBounds animationBounds,
+        @NotNull AnimationOptions animation
 ) {
 
     /** The revision of a snapshot that was never published, i.e. the declared defaults. */
@@ -162,6 +180,16 @@ public record ConfigSnapshot(
      *                                 the terrain reaction is the only thing in this plugin that reads
      *                                 blocks — and a block read cannot be moved off the thread that owns
      *                                 the chunk
+     * @param boardOnRightClick        whether right-clicking a vehicle seats the player who clicked it
+     * @param hud                      what the operator permits a vehicle's rider HUD to cost: whether
+     *                                 one may be sent at all, how often, how wide a line may be and how
+     *                                 many third-party elements may be registered. Carried whole for the
+     *                                 same reason the three above are — the vehicle layer's settings
+     *                                 source hands it through without rebuilding it, so the object a
+     *                                 control step reads is this one. The second group of keys in
+     *                                 {@code vehicle.yml} about cost rather than behaviour, and for the
+     *                                 same kind of reason: the engine performs the send, so the engine
+     *                                 owns its cost
      */
     public record VehicleOptions(
             int controlPeriodTicks,
@@ -171,7 +199,9 @@ public record ConfigSnapshot(
             @NotNull pandastic.studio.models.internal.vehicle.SeatSettings seats,
             @NotNull pandastic.studio.models.internal.vehicle.VehicleSettings.TerrainDefaults
                     terrainDefaults,
-            @NotNull pandastic.studio.models.internal.vehicle.TerrainSampling terrainSampling
+            @NotNull pandastic.studio.models.internal.vehicle.TerrainSampling terrainSampling,
+            boolean boardOnRightClick,
+            @NotNull pandastic.studio.models.internal.vehicle.HudSettings hud
     ) {
     }
 
@@ -216,13 +246,41 @@ public record ConfigSnapshot(
      *                                keyframe. Already resolved from its name, because a name that
      *                                resolves to nothing refuses the whole reload rather than reaching
      *                                a reader as a string it has to interpret
+     * @param viewerEmissionHz        per-viewer bone updates sent per second, to each viewer. Validated
+     *                                against {@code emissionHz} rather than against the loop rate,
+     *                                because a per-viewer pass happens inside a pose emission
      */
     public record RenderOptions(
             int emissionHz,
             boolean jitterTolerance,
             float boneDirtyEpsilonRadians,
             int boneNamesInMessage,
-            @NotNull AnimationOwnership animationOwnership
+            @NotNull AnimationOwnership animationOwnership,
+            int viewerEmissionHz
+    ) {
+    }
+
+    /**
+     * The values of {@code animation.yml} that no api type carries.
+     *
+     * <p>Two of the six keys. The other four are {@link PoseAnimationBounds}, which the api declares
+     * because the animation validator lives there — the same split {@code physics.yml} has between
+     * {@link ProfileBounds} and {@link RigOptions}.
+     *
+     * <p>There was a third, {@code scaleDirtyEpsilon}, and it is gone rather than retained: it was mapped,
+     * validated, round-tripped and <strong>read by nothing</strong>, because no layer publishes a per-bone
+     * scale multiplier for an epsilon to compare. It is withheld until the phase that does, which costs
+     * nothing — {@code ConfigService} reports a declared key a file lacks and writes it back with its
+     * comment inside an applied reload, so the "a file that already exists never grows a key" hazard that
+     * was given as the reason to declare it early is one this plugin already answers. See
+     * {@link AnimationSettings} for the derivation it will arrive with.
+     *
+     * @param blendInTicks  the ramp up a file inherits when it declares none
+     * @param blendOutTicks the ramp down a file inherits when it declares none
+     */
+    public record AnimationOptions(
+            int blendInTicks,
+            int blendOutTicks
     ) {
     }
 
@@ -363,7 +421,9 @@ public record ConfigSnapshot(
                 new ViewConfig(),
                 new BindingConfig(),
                 new CommandConfig(),
-                new InputConfig()
+                new InputConfig(),
+                new BossConfig(),
+                new AnimationConfig()
         ).snapshotOrThrow();
     }
 
@@ -380,7 +440,8 @@ public record ConfigSnapshot(
                 this.driverBounds,
                 this.ikTolerance, this.render, this.simulation, this.diagnostics, this.rig,
                 this.decoration, this.aiBounds, this.ai, this.vehicleBounds, this.vehicle, this.menu,
-                this.view, this.binding, this.command, this.clips, this.input);
+                this.view, this.binding, this.command, this.clips, this.input, this.boss,
+                this.animationBounds, this.animation);
     }
 
     /**

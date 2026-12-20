@@ -52,6 +52,15 @@ final class FakeBrainBridge implements BrainBridge {
         private boolean installed = true;
         int uninstalls;
 
+        /**
+         * How many times the running behaviours were stopped without the brain being replaced.
+         *
+         * <p>Counted separately from {@link #uninstalls} because the two are different operations with the
+         * same first half, and a hold that silently uninstalled the plan instead of holding it would pass
+         * any assertion that only counted "something stopped".
+         */
+        int behaviourStops;
+
         FakeInstallation(MemoryStore store) {
             this.store = store;
         }
@@ -64,6 +73,11 @@ final class FakeBrainBridge implements BrainBridge {
         @Override
         public boolean isInstalled() {
             return this.installed;
+        }
+
+        @Override
+        public void stopRunningBehaviours() {
+            this.behaviourStops++;
         }
 
         @Override

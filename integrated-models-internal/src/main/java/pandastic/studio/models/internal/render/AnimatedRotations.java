@@ -1,6 +1,7 @@
 package pandastic.studio.models.internal.render;
 
 import org.jetbrains.annotations.NotNull;
+import pandastic.studio.models.api.rig.AnimationOwnership;
 import pandastic.studio.models.api.rig.Rig;
 import pandastic.studio.models.api.rig.RotationAxis;
 

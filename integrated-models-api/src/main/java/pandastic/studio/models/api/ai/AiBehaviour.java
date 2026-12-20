@@ -69,7 +69,8 @@ public interface AiBehaviour {
     /**
      * Memories that must hold a value before this behaviour is considered at all.
      *
-     * <p>Empty by default, which means "consider me whenever my activity is active". Every memory named
+     *
+     *  <p>Empty by default, which means "consider me whenever my activity is active". Every memory named
      * here is automatically part of the plan, so there is no separate declaration step.
      *
      * @return the required memories; immutable, and the same set every call

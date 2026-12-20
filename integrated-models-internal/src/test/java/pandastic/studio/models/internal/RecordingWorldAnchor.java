@@ -1,6 +1,7 @@
 package pandastic.studio.models.internal;
 
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import pandastic.studio.models.api.decoration.DecorationPlacement;
 import pandastic.studio.models.api.pose.Pose;
 import pandastic.studio.models.api.render.PoseSink;
@@ -23,6 +24,8 @@ final class RecordingWorldAnchor implements DecorationAnchor {
     private final @NotNull RuntimeFixtures.Journal journal;
     private final @NotNull String name;
     private final @NotNull UUID worldId = RuntimeFixtures.id();
+
+    private @Nullable Rendering rendering;
 
     RecordingWorldAnchor(@NotNull RuntimeFixtures.Journal journal, @NotNull String name) {
         this.journal = journal;
@@ -51,7 +54,9 @@ final class RecordingWorldAnchor implements DecorationAnchor {
             @NotNull DecorationPlacement placement
     ) {
         this.journal.record(this.name + "-open");
-        return new Rendering();
+        final Rendering opened = new Rendering();
+        this.rendering = opened;
+        return opened;
     }
 
     @Override
@@ -59,10 +64,25 @@ final class RecordingWorldAnchor implements DecorationAnchor {
         return this.name;
     }
 
-    /** A renderer-side binding that records the two steps of its release. */
-    private final class Rendering implements DecorationRendering {
+    /** The binding this anchor last opened, or {@code null} if nothing ever bound through it. */
+    @Nullable Rendering rendering() {
+        return this.rendering;
+    }
+
+    /**
+     * A renderer-side binding that records the two steps of its release, and every boolean it is handed.
+     *
+     * <p>Recorded for {@link RecordingEntityAnchor.Rendering}'s reason: until {@code DecorationImpl}
+     * implemented the appearance vocabulary, nothing reached this seam at all on a decoration, and a
+     * fake that stored nothing could not tell the fix from the hole it closed.
+     */
+    final class Rendering implements DecorationRendering {
 
         private boolean closed;
+
+        private @Nullable Boolean glow;
+        private @Nullable Boolean boneGlow;
+        private @Nullable String bone;
 
         @Override
         public void moveTo(@NotNull DecorationPlacement placement) {
@@ -100,6 +120,30 @@ final class RecordingWorldAnchor implements DecorationAnchor {
         @Override
         public boolean isClosed() {
             return this.closed;
+        }
+
+        @Override
+        public void setGlow(boolean glow) {
+            this.glow = glow;
+        }
+
+        @Override
+        public void setBoneGlow(@NotNull String boneName, boolean glow) {
+            this.bone = boneName;
+            this.boneGlow = glow;
+        }
+
+        /** The booleans this binding was handed, {@code null} for a call that never arrived. */
+        @Nullable Boolean glow() {
+            return this.glow;
+        }
+
+        @Nullable Boolean boneGlow() {
+            return this.boneGlow;
+        }
+
+        @Nullable String bone() {
+            return this.bone;
         }
     }
 }

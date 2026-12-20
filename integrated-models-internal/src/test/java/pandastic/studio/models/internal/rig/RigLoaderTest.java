@@ -2,6 +2,8 @@ package pandastic.studio.models.internal.rig;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import pandastic.studio.models.api.locomotion.AuthoredGait;
+import pandastic.studio.models.api.locomotion.GaitRole;
 import pandastic.studio.models.api.rig.AxisLimits;
 import pandastic.studio.models.api.rig.ClipRole;
 import pandastic.studio.models.api.rig.PhysicsKind;
@@ -31,6 +33,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -176,6 +179,17 @@ class RigLoaderTest {
                         "the example leaves run commented out, to document that a role may be omitted"),
                 () -> assertTrue(rig.bone(0).animationOwned()),
                 () -> assertEquals(1, rig.animationOwnedBoneCount()),
+                // The gait section too: the example states the three scalars and leaves the role table
+                // and the segment lengths commented out, which is what a rig with no limbs should do.
+                () -> assertTrue(rig.gait().isEnabled()),
+                () -> assertEquals(180F, rig.gait().facingDegrees(), EPSILON),
+                () -> assertEquals(-1F, rig.gait().kneeBendSign(), EPSILON),
+                () -> assertTrue(rig.gait().statesQuadruped()),
+                () -> assertFalse(rig.gait().quadruped()),
+                () -> assertFalse(rig.gait().statesRoles(),
+                        "the example leaves the roles commented out, to document that a rig with no"
+                                + " limbs states none"),
+                () -> assertFalse(rig.gait().statesSegments()),
                 () -> assertEquals(2, rig.seatCount()),
                 () -> assertEquals("seat_driver", rig.driverSeat().orElseThrow().locator()),
                 () -> assertEquals("seat_driver", rig.driverSeat().orElseThrow().name(),
@@ -1862,5 +1876,435 @@ class RigLoaderTest {
                 () -> assertEquals(0, rig.animationOwnedBoneCount()),
                 () -> assertEquals(5, rig.boneCount()),
                 () -> assertEquals(2, rig.physicsBoneCount()));
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // gait
+    // ------------------------------------------------------------------------------------------
+
+    /** A file with {@code gait} spliced in above a two-legged body. */
+    private static RigLoadResult loadGait(String gaitBlock) {
+        return load("""
+                name: doll
+                model: doll_model
+                gait:
+                """ + gaitBlock.indent(6) + """
+                bones:
+                  body: {}
+                  head:
+                    parent: body
+                  left_leg:
+                    parent: body
+                  left_leg_joint:
+                    parent: left_leg
+                  left_foot:
+                    parent: left_leg_joint
+                  right_leg:
+                    parent: body
+                  right_leg_joint:
+                    parent: right_leg
+                  right_foot:
+                    parent: right_leg_joint
+                """);
+    }
+
+    @Test
+    void aFileThatSaysNothingAboutWalkingCarriesTheUnstatedGait() {
+        // The compatibility case, and the only one that matters for the rigs already in rigs/: an
+        // absent section leaves the conventional limb names in charge, exactly as before.
+        final RigLoadResult result = load("""
+                name: doll
+                model: doll_model
+                bones:
+                  body: {}
+                """);
+
+        assertAll(
+                () -> assertNoDiagnostics(result),
+                () -> assertSame(AuthoredGait.UNSTATED, result.rigOrThrow().gait()));
+    }
+
+    @Test
+    void readsTheSwitchThatTurnsAGaitOff() {
+        // The key the whole section exists for: a model that ships its own keyframed walk has every
+        // limb written by the renderer already, and before this there was no way to decline.
+        final RigLoadResult result = loadGait("enabled: false\n");
+
+        assertAll(
+                () -> assertNoDiagnostics(result),
+                () -> assertFalse(result.rigOrThrow().gait().isEnabled()));
+    }
+
+    @Test
+    void anAbsentEnabledKeyLeavesTheGaitOn() {
+        final RigLoadResult result = loadGait("facing: 90\n");
+
+        assertAll(
+                () -> assertNoDiagnostics(result),
+                () -> assertTrue(result.rigOrThrow().gait().isEnabled()));
+    }
+
+    @Test
+    void readsAnUnreadableEnabledAsOnRatherThanOff() {
+        // The asymmetry with every other unreadable value, which fall back to "said nothing": reading
+        // an unparseable switch as off would take the gait away from a file that was asking for it.
+        // (`yes` is not the example, deliberately - the YAML layer resolves that one to a boolean.)
+        final RigLoadResult result = loadGait("enabled: sometimes\n");
+
+        assertAll(
+                () -> assertTrue(result.rigOrThrow().gait().isEnabled()),
+                () -> assertSays(result, Severity.WARNING, "enabled", "not true or false"));
+    }
+
+    @Test
+    void warnsAboutEveryKeyInADisabledGaitBlock() {
+        // A value nothing reads is worse than one that was rejected: the author tunes a facing for an
+        // afternoon and nothing moves, because two lines above it the gait was switched off.
+        final RigLoadResult result = loadGait("""
+                enabled: false
+                facing: 180
+                """);
+
+        assertAll(
+                () -> assertFalse(result.rigOrThrow().gait().isEnabled()),
+                () -> assertSays(result, Severity.WARNING, "facing", "disabled", "nothing reads it"));
+    }
+
+    @Test
+    void readsAStatedRoleTable() {
+        final RigLoadResult result = loadGait("""
+                roles:
+                  torso: body
+                  head: head
+                  left_thigh: left_leg
+                  left_shin: left_leg_joint
+                  left_foot: left_foot
+                """);
+        final AuthoredGait gait = result.rigOrThrow().gait();
+
+        assertAll(
+                () -> assertNoDiagnostics(result),
+                () -> assertTrue(gait.statesRoles()),
+                () -> assertEquals(5, gait.statedRoleCount()),
+                () -> assertEquals("body", gait.boneOf(GaitRole.TORSO)),
+                () -> assertEquals("left_leg_joint", gait.boneOf(GaitRole.LEFT_SHIN)),
+                () -> assertNull(gait.boneOf(GaitRole.RIGHT_THIGH),
+                        "a role the file leaves out is a role the gait does not drive"));
+    }
+
+    @Test
+    void matchesRoleKeysLikeEveryOtherKeyInThisFormat() {
+        final RigLoadResult result = loadGait("""
+                roles:
+                  left-thigh: left_leg
+                  leftShin: left_leg_joint
+                  LEFT_FOOT: left_foot
+                """);
+        final AuthoredGait gait = result.rigOrThrow().gait();
+
+        assertAll(
+                () -> assertNoDiagnostics(result),
+                () -> assertEquals("left_leg", gait.boneOf(GaitRole.LEFT_THIGH)),
+                () -> assertEquals("left_leg_joint", gait.boneOf(GaitRole.LEFT_SHIN)),
+                () -> assertEquals("left_foot", gait.boneOf(GaitRole.LEFT_FOOT)));
+    }
+
+    @Test
+    void reportsAnUnknownRole() {
+        final RigLoadResult result = loadGait("""
+                roles:
+                  tail: body
+                """);
+
+        assertAll(
+                // Nothing survived, so the gait goes off rather than back to the convention.
+                () -> assertFalse(result.rigOrThrow().gait().isEnabled()),
+                () -> assertSays(result, Severity.WARNING, "unknown key 'tail'", "roles"));
+    }
+
+    @Test
+    void dropsARoleNamingABoneTheRigDoesNotDeclare() {
+        // The silent one: a role resolves its bone against the rig, so a misspelled name is a limb
+        // that never moves while the rest of the gait works.
+        final RigLoadResult result = loadGait("""
+                roles:
+                  torso: body
+                  head: hedd
+                """);
+        final AuthoredGait gait = result.rigOrThrow().gait();
+
+        assertAll(
+                () -> assertTrue(gait.isEnabled()),
+                () -> assertEquals(1, gait.statedRoleCount()),
+                () -> assertNull(gait.boneOf(GaitRole.HEAD)),
+                () -> assertSays(result, Severity.WARNING, "head", "hedd", "does not declare"));
+    }
+
+    @Test
+    void dropsASegmentRoleWithNothingAboveIt() {
+        final RigLoadResult result = loadGait("""
+                roles:
+                  torso: body
+                  left_shin: left_leg_joint
+                """);
+        final AuthoredGait gait = result.rigOrThrow().gait();
+
+        assertAll(
+                () -> assertEquals(1, gait.statedRoleCount()),
+                () -> assertNull(gait.boneOf(GaitRole.LEFT_SHIN)),
+                () -> assertSays(result, Severity.WARNING, "left_shin", "left_thigh"));
+    }
+
+    @Test
+    void dropsTheSecondOfTwoRolesOnOneBone() {
+        // Not a blend: locomotion writes absolute rotations, so one role would erase the other and
+        // which one that is depends on an ordering the file cannot see.
+        final RigLoadResult result = loadGait("""
+                roles:
+                  torso: body
+                  head: BODY
+                """);
+        final AuthoredGait gait = result.rigOrThrow().gait();
+
+        assertAll(
+                () -> assertEquals(1, gait.statedRoleCount()),
+                () -> assertEquals("body", gait.boneOf(GaitRole.TORSO)),
+                () -> assertSays(result, Severity.WARNING, "torso", "head", "overwrite"));
+    }
+
+    @Test
+    void warnsAboutARoleOnAnAnimationOwnedBone() {
+        // The mistake the six animal rigs in this repository are the evidence for: a clip already
+        // keyframes that bone, so the walk cycle would be a second writer to the same display.
+        // Warned about and kept, like physics on an animation-owned bone - the author may know that
+        // the clip and the gait move it on different axes.
+        final RigLoadResult result = load("""
+                name: deer
+                model: deer_model
+                gait:
+                  roles:
+                    torso: torso
+                bones:
+                  torso:
+                    animation-owned: true
+                """);
+
+        assertAll(
+                () -> assertEquals(1, result.rigOrThrow().gait().statedRoleCount()),
+                () -> assertSays(result, Severity.WARNING,
+                        "torso", "animation-owned", "enabled: false"));
+    }
+
+    @Test
+    void turnsTheGaitOffWhenARolesBlockYieldsNothing() {
+        // Deliberately not a fall back to the convention. A file that opens a roles block has taken
+        // the table over, and one typo must not quietly hand the rig back to name-guessing - which
+        // would then bind the very bones the file was trying to re-point.
+        final RigLoadResult result = loadGait("""
+                roles:
+                  torso: nosuchbone
+                """);
+
+        assertAll(
+                () -> assertFalse(result.rigOrThrow().gait().isEnabled()),
+                () -> assertSays(result, Severity.WARNING, "no role could be used", "owns the whole"));
+    }
+
+    @Test
+    void readsStatedSegmentLengths() {
+        final RigLoadResult result = loadGait("""
+                roles:
+                  left_thigh: left_leg
+                  left_shin: left_leg_joint
+                segments:
+                  thigh: 0.75
+                  shin: 0.65
+                """);
+        final AuthoredGait gait = result.rigOrThrow().gait();
+
+        assertAll(
+                () -> assertNoDiagnostics(result),
+                () -> assertTrue(gait.statesSegments()),
+                () -> assertEquals(0.75F, gait.thighLength(), EPSILON),
+                () -> assertEquals(0.65F, gait.shinLength(), EPSILON));
+    }
+
+    @Test
+    void dropsAHalfStatedSegmentPair() {
+        // One length alone places the ankle at an unknown distance from the hip, which is a wrong
+        // answer rather than half of one.
+        final RigLoadResult result = loadGait("""
+                roles:
+                  left_thigh: left_leg
+                  left_shin: left_leg_joint
+                segments:
+                  thigh: 0.75
+                """);
+
+        assertAll(
+                () -> assertFalse(result.rigOrThrow().gait().statesSegments()),
+                () -> assertSays(result, Severity.WARNING, "'thigh' but not 'shin'", "measured"));
+    }
+
+    @Test
+    void dropsASegmentPairThatIsNotTwoPositiveLengths() {
+        final RigLoadResult result = loadGait("""
+                roles:
+                  left_thigh: left_leg
+                  left_shin: left_leg_joint
+                segments:
+                  thigh: 0.75
+                  shin: -1
+                """);
+
+        assertAll(
+                () -> assertFalse(result.rigOrThrow().gait().statesSegments()),
+                () -> assertSays(result, Severity.WARNING, "segments", "positive", "measured"));
+    }
+
+    @Test
+    void doesNotRangeCheckStatedSegmentsHere() {
+        // The range is the operator's BindingBounds, which this loader is not given: a rig file is
+        // portable and that figure is a statement about one server's model scale. The binding layer
+        // checks it, and throws there rather than reverting to a measurement.
+        final RigLoadResult result = loadGait("""
+                roles:
+                  left_thigh: left_leg
+                  left_shin: left_leg_joint
+                segments:
+                  thigh: 900
+                  shin: 900
+                """);
+
+        assertAll(
+                () -> assertNoDiagnostics(result),
+                () -> assertEquals(900F, result.rigOrThrow().gait().thighLength(), EPSILON));
+    }
+
+    @Test
+    void warnsAboutSegmentLengthsNoStatedRoleReads() {
+        // Only a kneed leg is solved with lengths, so without a shin role the author has measured a
+        // model for a value nothing consumes.
+        final RigLoadResult result = loadGait("""
+                roles:
+                  left_thigh: left_leg
+                segments:
+                  thigh: 0.75
+                  shin: 0.65
+                """);
+
+        assertAll(
+                () -> assertTrue(result.rigOrThrow().gait().statesSegments()),
+                () -> assertSays(result, Severity.WARNING, "no 'left_shin'", "no effect"));
+    }
+
+    @Test
+    void readsTheAuthoredFacingAndTheKneeDirection() {
+        final RigLoadResult result = loadGait("""
+                facing: 180
+                knee-bend: -1
+                quadruped: true
+                """);
+        final AuthoredGait gait = result.rigOrThrow().gait();
+
+        assertAll(
+                () -> assertNoDiagnostics(result),
+                () -> assertEquals(180F, gait.facingDegrees(), EPSILON),
+                () -> assertEquals(-1F, gait.kneeBendSign(), EPSILON),
+                () -> assertTrue(gait.statesQuadruped()),
+                () -> assertTrue(gait.quadruped()));
+    }
+
+    @Test
+    void dropsAFacingThatIsNotAnAngle() {
+        // Falls back to "said nothing" rather than to a number: a facing invented after a typo walks
+        // the model sideways, and the line in the file still reads correctly.
+        final RigLoadResult result = loadGait("facing: north\n");
+
+        assertAll(
+                () -> assertFalse(result.rigOrThrow().gait().statesFacing()),
+                () -> assertSays(result, Severity.WARNING, "facing", "finite number of degrees"));
+    }
+
+    @Test
+    void clampsAKneeBendToTheSignItNames() {
+        // The one clamp in this section, and the one with no room to be wrong: the key selects between
+        // two directions, so any non-zero number names one of them.
+        final RigLoadResult result = loadGait("knee-bend: -4\n");
+
+        assertAll(
+                () -> assertEquals(-1F, result.rigOrThrow().gait().kneeBendSign(), EPSILON),
+                () -> assertSays(result, Severity.WARNING, "knee-bend", "direction rather than a scale"));
+    }
+
+    @Test
+    void dropsAKneeBendThatNamesNoDirection() {
+        final RigLoadResult result = loadGait("knee-bend: 0\n");
+
+        assertAll(
+                () -> assertFalse(result.rigOrThrow().gait().statesKneeBendSign()),
+                () -> assertSays(result, Severity.WARNING, "knee-bend", "names no direction"));
+    }
+
+    @Test
+    void readsAQuadrupedFlagInBothDirectionsAndOnlyWhenPresent() {
+        assertAll(
+                () -> assertFalse(loadGait("facing: 0\n").rigOrThrow().gait().statesQuadruped(),
+                        "an absent key must leave the name convention's guess alone"),
+                // False is a real statement: a biped built out of `left_leg` and `right_leg` is exactly
+                // what the convention mistakes for the front half of a quadruped.
+                () -> assertTrue(loadGait("quadruped: false\n").rigOrThrow().gait().statesQuadruped()),
+                () -> assertFalse(loadGait("quadruped: false\n").rigOrThrow().gait().quadruped()));
+    }
+
+    @Test
+    void reportsAnUnknownKeyInsideTheGaitBlock() {
+        final RigLoadResult result = loadGait("stride: 1.3\n");
+
+        assertAll(
+                () -> assertTrue(result.isSuccess()),
+                () -> assertSays(result, Severity.WARNING, "unknown key 'stride'", "gait"));
+    }
+
+    @Test
+    void leavesTheGaitUnstatedWhenTheSectionIsNotAMapping() {
+        final RigLoadResult result = load("""
+                name: doll
+                model: doll_model
+                gait: true
+                bones:
+                  body: {}
+                """);
+
+        assertAll(
+                () -> assertSame(AuthoredGait.UNSTATED, result.rigOrThrow().gait()),
+                () -> assertSays(result, Severity.WARNING, "gait", "conventional limb names"));
+    }
+
+    @Test
+    void dropsAGaitRoleOnABoneTheBoneCeilingDropped() {
+        // The gait is read against the bones that SURVIVE the ceiling rather than the ones the file
+        // declared: the alternative is a rig refused outright by the builder over a bone the file was
+        // already told it had lost.
+        final RigLoadSettings settings = new RigLoadSettings(
+                RigFixtures.SOLVER, new RigBounds(1), RigFixtures.SEAT_BOUNDS,
+                RigFixtures.PROFILE_BOUNDS, RigFixtures.PROFILE_DEFAULTS, 0.99F, 1.0E-4F);
+        final RigLoadResult result = load("""
+                name: doll
+                model: doll_model
+                gait:
+                  roles:
+                    torso: body
+                    head: head
+                bones:
+                  body: {}
+                  head:
+                    parent: body
+                """, settings);
+
+        assertAll(
+                () -> assertTrue(result.isSuccess(), () -> render(result)),
+                () -> assertEquals(1, result.rigOrThrow().gait().statedRoleCount()),
+                () -> assertSays(result, Severity.WARNING, "head", "does not declare"));
     }
 }

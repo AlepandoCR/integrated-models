@@ -58,7 +58,57 @@ class VehicleSamplingConfigTest {
                 () -> assertEquals(15F, sampling.turnDeadbandDegrees()),
                 () -> assertEquals(2, sampling.minIntervalTicks()),
                 () -> assertEquals(40, sampling.maxAgeTicks()),
+                () -> assertEquals(4, sampling.maxProbeColumnsAhead()),
                 () -> assertTrue(sampling.onlyWhenSeen())
+        );
+    }
+
+    @Test
+    void theShippedColumnCeilingCoversAClimbAtTheSpeedThisFilePermits() {
+        // The key is a cost bound, but a cost bound set too low reintroduces the defect it was added for:
+        // a vehicle has to see a step while there is still room to rise over it, and the room it needs is
+        // its speed times the ticks it spends rising plus the ticks between two readings. A ground
+        // vehicle at the file's own default step duration, read at the file's own default interval, has
+        // to be covered at the top speed the same file permits — or the shipped configuration ships the
+        // bug.
+        final VehicleSettings declared = new VehicleSettings() {
+        };
+        final TerrainSampling sampling =
+                mapVehicle(declared).snapshotOrThrow().vehicle().terrainSampling();
+
+        final float needed = TerrainSample.PROBE_RUN_BLOCKS
+                + declared.maxSpeedBlocksPerTick()
+                        * ((float) sampling.minIntervalTicks()
+                                + (float) declared.defaultGroundStepDurationTicks());
+
+        assertAll(
+                () -> assertTrue((float) sampling.maxProbeColumnsAhead() >= needed,
+                        () -> "a vehicle at " + declared.maxSpeedBlocksPerTick()
+                                + " blocks a tick needs " + needed + " blocks of look-ahead but the"
+                                + " ceiling is " + sampling.maxProbeColumnsAhead() + " column(s)"),
+                () -> assertEquals(needed, sampling.probeRunBlocks(
+                        declared.maxSpeedBlocksPerTick(),
+                        declared.defaultGroundStepDurationTicks()), 1.0E-5F,
+                        "and the run it derives is therefore the arithmetic rather than the clamp")
+        );
+    }
+
+    @Test
+    void aProbeThatLooksAtNoColumnAheadIsRefused() {
+        // One column is the grid unit, so it is the floor: a probe that asks about no column ahead reads
+        // the ground under the vehicle and learns nothing from it, while still paying for that column.
+        final ConfigMapper.Result result = mapVehicle(new VehicleSettings() {
+
+            @Override
+            public int terrainMaxProbeColumnsAhead() {
+                return 0;
+            }
+        });
+
+        assertAll(
+                () -> assertFalse(result.isSuccess()),
+                () -> assertTrue(complainsAbout(result, "terrain.maxProbeColumnsAhead"),
+                        () -> result.diagnostics().toString())
         );
     }
 

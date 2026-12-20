@@ -116,7 +116,8 @@ final class QuietVehicleHost implements VehicleHost {
     public boolean probeTerrain(
             @NotNull TerrainSample sample,
             float reachBlocks,
-            float headingDegrees
+            float headingDegrees,
+            float runBlocks
     ) {
         this.probes++;
         if (!this.terrainKnown) {

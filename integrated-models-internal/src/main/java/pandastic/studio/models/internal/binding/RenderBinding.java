@@ -62,6 +62,40 @@ public interface RenderBinding {
 
     default void setScale(float scale) {}
     default void setRotation(float pitchDegrees, float yawDegrees) {}
+
+    /**
+     * Sets the whole-model roll, in degrees, positive with the model's right side down.
+     *
+     * <p>Separate from {@link #setRotation} rather than a third parameter on it, because the two reach the
+     * client through different mechanisms and only one of them is the renderer's. A pitch and a yaw are
+     * the renderer's own whole-model rotation; a roll has no field there — BetterModel's
+     * {@code ModelRotation} is a two-component record — so it is folded into the per-bone transforms the
+     * pose sink writes. Which means a backend with no sink of its own has nowhere to put it and keeps the
+     * no-op, and a caller that sets a pitch and a yaw does not silently level a model somebody is
+     * banking.
+     *
+     * @param rollDegrees the roll in degrees; must be finite
+     */
+    default void setBodyRoll(float rollDegrees) {}
+
+    /**
+     * Publishes the per-viewer bone holds in force for this model, whole.
+     *
+     * <p>One immutable value rather than a hold-this-bone-for-this-player call, for the reason
+     * {@link #setBodyRoll} is one value: it is read on the emission path, which may not be made to take
+     * a lock a consumer's thread holds, and a value published by one reference store is seen complete or
+     * not at all. The authoritative copy lives on the <em>model</em> — see
+     * {@code ViewerBoneHoldHolder} — and this is the model pushing it down after every change and once
+     * more immediately after a bind, so a hold set before a deferred spawn is in force on the first
+     * emission.
+     *
+     * <p>A backend with no pose sink of its own keeps the no-op, exactly as it does for the roll: a
+     * per-viewer bone transform is a per-bone transform, and a backend that writes none has nowhere to
+     * put it. {@code Model#holdBoneRotation(Player, String, float, float, float)} then answers
+     * {@code false}, which is the honest answer rather than a value accepted and discarded.
+     */
+    default void viewerHolds(@NotNull pandastic.studio.models.internal.sim.ViewerBoneHolds holds) {}
+
     default void setTint(int rgb) {}
     default void clearTint() {}
     default void setGlow(boolean glow) {}

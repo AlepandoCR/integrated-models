@@ -5,9 +5,11 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -25,6 +27,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 final class InputSnapshotTest {
 
     private static final long SECOND = 1_000_000_000L;
+
+    /** Any tuning: every assertion below states its own duration rather than leaning on these. */
+    private static final InputTuning TUNING = InputTuning.ofMillis(250L, 500L, 250L);
 
     @Test
     @DisplayName("the timing arrays are copied in, so a later write by the capture layer is not visible")
@@ -105,14 +110,76 @@ final class InputSnapshotTest {
     }
 
     @Test
-    @DisplayName("staleness is measured from the publication time")
-    void staleness() {
-        final InputSnapshot snapshot = InputSnapshot.ofFlags(
-                InputState.of(InputKey.FORWARD), InputState.NONE, SECOND);
+    @DisplayName("a snapshot read later reports the longer hold, with everything else unchanged")
+    void readingLaterGrowsTheHold() {
+        // The defect this exists for: a publication happens when the input changes, so a key held for
+        // ten seconds has a publication ten seconds old and heldNanos measured against it reads nearly
+        // zero. A poller asks for the input "as of now", which is the only reading under which a hold
+        // threshold can ever be reached by holding a key.
+        final long[] downSince = new long[InputKey.COUNT];
+        downSince[InputKey.FORWARD.bit()] = SECOND;
+        final InputSnapshot published = InputSnapshot.of(
+                InputState.of(InputKey.FORWARD), InputState.NONE, SECOND,
+                downSince, new long[InputKey.COUNT], 7L);
 
-        assertFalse(snapshot.isStale(SECOND + 100L, SECOND));
-        assertFalse(snapshot.isStale(2L * SECOND, SECOND));
-        assertTrue(snapshot.isStale(2L * SECOND + 1L, SECOND));
+        final InputSnapshot later = published.observedAt(SECOND + 10L * SECOND);
+
+        assertAll(
+                () -> assertEquals(0L, published.heldNanos(InputKey.FORWARD),
+                        "at the publication the key had just gone down"),
+                () -> assertEquals(10L * SECOND, later.heldNanos(InputKey.FORWARD),
+                        "ten seconds later it has been down for ten seconds"),
+                () -> assertEquals(published.state(), later.state()),
+                () -> assertEquals(published.previous(), later.previous()),
+                () -> assertEquals(7L, later.sequence(),
+                        "restamping is not an observation, so it must not look like one")
+        );
+    }
+
+    @Test
+    @DisplayName("a lingering momentary input keeps its own duration across a restamp")
+    void readingLaterDoesNotTurnAClickIntoAHold() {
+        // InputKind.PULSE states, in the published api, that heldNanos for a momentary key is never more
+        // than the gap between two publications and that a hold on one can never match. A pulse bit is
+        // deliberately left in the published state for its visibility window so a poller can see a click
+        // it would otherwise step over, so restamping the whole snapshot at the read would grow that
+        // bit's hold from the click to the read — and a hold(ATTACK, anything-under-the-window) would
+        // then match a single click.
+        final long[] downSince = new long[InputKey.COUNT];
+        downSince[InputKey.ATTACK.bit()] = SECOND;
+        downSince[InputKey.FORWARD.bit()] = SECOND;
+        final InputSnapshot click = InputSnapshot.of(
+                InputState.of(InputKey.ATTACK, InputKey.FORWARD), InputState.of(InputKey.FORWARD),
+                SECOND, downSince, new long[InputKey.COUNT], 3L);
+
+        final InputSnapshot later = click.observedAt(SECOND + SECOND / 4L);
+
+        assertAll(
+                () -> assertEquals(0L, later.heldNanos(InputKey.ATTACK),
+                        "a click has no duration, however long ago it was read"),
+                () -> assertFalse(
+                        InputCombination.hold(InputKey.ATTACK, SECOND / 8L).matches(later, TUNING),
+                        "a hold on a momentary input must stay unsatisfiable"),
+                () -> assertEquals(SECOND / 4L, later.heldNanos(InputKey.FORWARD),
+                        "the held key beside it still grows"),
+                () -> assertTrue(later.isDown(InputKey.ATTACK),
+                        "the pulse is still visible to the poller; only its duration is pinned")
+        );
+    }
+
+    @Test
+    @DisplayName("restamping a snapshot with nothing down answers the same object")
+    void readingLaterIsFreeWhenNothingIsHeld() {
+        // Which is what keeps a vehicle whose rider is pressing nothing allocation-free, and what keeps
+        // IDLE identical to itself so a caller may compare it by reference.
+        assertSame(InputSnapshot.IDLE, InputSnapshot.IDLE.observedAt(10L * SECOND));
+
+        final InputSnapshot held = InputSnapshot.ofFlags(
+                InputState.of(InputKey.FORWARD), InputState.NONE, SECOND);
+        assertSame(held, held.observedAt(SECOND),
+                "an instant that is not later is not a new reading");
+        assertSame(held, held.observedAt(SECOND - 1L),
+                "nor is one that went backwards");
     }
 
     @Test
@@ -144,6 +211,6 @@ final class InputSnapshotTest {
     }
 
     private static InputTuning tuning() {
-        return InputTuning.ofMillis(250L, 500L, 250L, 1_500L);
+        return InputTuning.ofMillis(250L, 500L, 250L);
     }
 }

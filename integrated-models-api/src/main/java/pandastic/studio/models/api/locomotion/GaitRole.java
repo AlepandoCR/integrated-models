@@ -1,6 +1,9 @@
 package pandastic.studio.models.api.locomotion;
 
+import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.Locale;
 
 /**
  * The limb slots a gait knows how to drive.
@@ -102,6 +105,48 @@ public enum GaitRole {
     /** The role at {@code ordinal}, without the defensive copy {@link #values()} makes. */
     public static GaitRole at(int ordinal) {
         return VALUES[ordinal];
+    }
+
+    /**
+     * Parses the spelling a rig file uses, leniently about case and about {@code -} and {@code _}.
+     *
+     * <p>The same leniency {@link pandastic.studio.models.api.rig.ClipRole#parse(String)} has, and for
+     * the same reason: a role key is this library's own vocabulary, so {@code left-thigh},
+     * {@code left_thigh} and {@code leftThigh} may as well be one key. Note the asymmetry with the
+     * <em>value</em> on the other side of such a mapping, a bone name, which is normalised far more
+     * conservatively — it has to match a bone in a model this library does not own.
+     *
+     * @param value the authored spelling
+     * @throws IllegalArgumentException if the value names no role. A rig <em>file</em> gets a
+     *                                  diagnostic and loses the key instead; this throw is for a
+     *                                  programmatic caller, who has a bug rather than a typo
+     */
+    public static @NotNull GaitRole parse(@NotNull String value) {
+        final String canonical = value.trim().toLowerCase(Locale.ROOT)
+                .replace("-", "").replace("_", "");
+        for (final GaitRole role : VALUES) {
+            if (role.key().replace("_", "").equals(canonical)) {
+                return role;
+            }
+        }
+        throw new IllegalArgumentException("Unknown gait role '" + value + "'; expected " + names());
+    }
+
+    /** Every role's authored spelling, for a message that lists the options. */
+    public static @NotNull String names() {
+        final StringBuilder names = new StringBuilder();
+        for (final GaitRole role : VALUES) {
+            if (!names.isEmpty()) {
+                names.append(", ");
+            }
+            names.append(role.key());
+        }
+        return names.toString();
+    }
+
+    /** This role's key in a rig file, which is its name in lower case: {@code left_thigh}. */
+    public @NotNull String key() {
+        return name().toLowerCase(Locale.ROOT);
     }
 
     /**

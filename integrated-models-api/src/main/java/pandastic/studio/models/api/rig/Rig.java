@@ -4,6 +4,8 @@ import org.jetbrains.annotations.Contract;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import pandastic.studio.models.api.locomotion.ArmSwingAxis;
+import pandastic.studio.models.api.locomotion.AuthoredGait;
+import pandastic.studio.models.api.locomotion.GaitRole;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -11,6 +13,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
@@ -38,7 +41,7 @@ import java.util.Set;
  * shows up as a chain lagging its own root by a frame and is invisible in code review. Making the
  * ordering a construction-time requirement removes the failure mode instead of documenting it.
  *
- * <h2>Three things a rig carries besides bones</h2>
+ * <h2>Four things a rig carries besides bones</h2>
  * <ul>
  *   <li>{@link #kind()} — what the rig is for. It gates the rest of the format rather than changing how
  *       anything moves: {@link RigKind#VEHICLE} is the only kind that may declare seats.</li>
@@ -47,6 +50,10 @@ import java.util.Set;
  *   <li>{@link #clips()} — which of the model's <em>own</em> animations plays in each locomotion state,
  *       and {@link RigBone#animationOwned()} per bone. Both exist so the layer that composes our pose
  *       with the renderer's animation pass can see where the two overlap instead of racing it.</li>
+ *   <li>{@link #gait()} — what the rig says about walking: which bone fills each limb role, the leg
+ *       segment lengths, the authored facing, and whether a gait may run on this rig at all. Entirely
+ *       optional, and {@link AuthoredGait#UNSTATED} for a rig that says nothing, which is what keeps a
+ *       rig written before the section existed meaning what it meant then.</li>
  * </ul>
  */
 public final class Rig {
@@ -67,6 +74,19 @@ public final class Rig {
     private final @NotNull ArmSwingAxis handSwingAxis;
     private final @NotNull List<RigSeat> seats;
     private final @NotNull RigClips clips;
+    private final @NotNull AuthoredGait gait;
+
+    /**
+     * What this rig says should happen to its own {@code animation-owned} bones, or {@code null} when it
+     * says nothing and the server-wide policy applies.
+     *
+     * <p>Nullable rather than defaulted to {@link AnimationOwnership#RENDERER}, and the distinction is
+     * the whole point: "this rig wants the renderer to own its clipped bones" and "this rig has no
+     * opinion" are different statements, and only the second one follows a reload of {@code render.yml}.
+     * Defaulting here would silently pin every rig to whatever the shipped default happened to be on the
+     * day it was written.
+     */
+    private final @Nullable AnimationOwnership animationOwnership;
 
     private Rig(
             @NotNull String name,
@@ -77,8 +97,11 @@ public final class Rig {
             @NotNull ArmSwingAxis armSwingAxis,
             @NotNull ArmSwingAxis handSwingAxis,
             @NotNull List<RigSeat> seats,
-            @NotNull RigClips clips
+            @NotNull RigClips clips,
+            @NotNull AuthoredGait gait,
+            @Nullable AnimationOwnership animationOwnership
     ) {
+        this.animationOwnership = animationOwnership;
         this.name = name;
         this.modelId = modelId;
         this.kind = kind;
@@ -88,6 +111,7 @@ public final class Rig {
         this.handSwingAxis = handSwingAxis;
         this.seats = List.copyOf(seats);
         this.clips = clips;
+        this.gait = gait;
 
         int physicsCount = 0;
         int animatedCount = 0;
@@ -129,7 +153,8 @@ public final class Rig {
             throw new IllegalArgumentException("A model-only rig needs a model id");
         }
         return new Rig(modelId, modelId, RigKind.CREATURE, List.of(), Map.of(),
-                ArmSwingAxis.PITCH, ArmSwingAxis.PITCH, List.of(), RigClips.NONE);
+                ArmSwingAxis.PITCH, ArmSwingAxis.PITCH, List.of(), RigClips.NONE,
+                AuthoredGait.UNSTATED, null);
     }
 
     /**
@@ -147,7 +172,7 @@ public final class Rig {
         return new Rig(modelId, modelId, RigKind.CREATURE,
                 List.of(new RigBone(normalized, RigBone.NO_PARENT, null, false)),
                 Map.of(normalized, 0), ArmSwingAxis.PITCH, ArmSwingAxis.PITCH,
-                List.of(), RigClips.NONE);
+                List.of(), RigClips.NONE, AuthoredGait.UNSTATED, null);
     }
 
     /**
@@ -287,6 +312,59 @@ public final class Rig {
     }
 
     /**
+     * What <em>this rig</em> says should happen to its {@code animation-owned} bones, or empty when it
+     * says nothing and the server-wide policy decides.
+     *
+     * <h2>Why a rig may override a server-wide setting, which almost nothing else here may</h2>
+     * {@code render.yml}'s {@code animationOwnedBonePolicy} is a statement about <em>the models a server
+     * has installed</em>, and a server with one hand-animated creature pack has exactly one right answer
+     * for all of them. A server with two packs does not: the policy is a function of how a particular
+     * rigger authored a particular model — whether its clips keyframe the same bones this plugin drives
+     * — so pinning every model on the box to one answer means the second pack is wrong whichever answer
+     * is chosen, and the only workaround is to not install it.
+     *
+     * <p>The flag the policy acts on, {@link RigBone#animationOwned()}, is already declared per bone in
+     * the rig file. So the rig file is where the rig's own answer belongs, and this is it:
+     * {@code animation-ownership: compose} at the top level of a rig file. A rig that omits the key
+     * answers empty, which is not {@link AnimationOwnership#RENDERER} — an absent key follows a reload of
+     * {@code render.yml} and a declared one does not, and that is the entire difference between the two.
+     *
+     * @return the rig's own policy, or empty to defer to configuration
+     */
+    public @NotNull Optional<AnimationOwnership> animationOwnership() {
+        return Optional.ofNullable(this.animationOwnership);
+    }
+
+    /**
+     * {@link #animationOwnership()} resolved against the server-wide policy.
+     *
+     * <p>The form the emission path wants, declared here as the one copy so that "a rig that says
+     * nothing follows configuration" is written down once rather than at every call site that could get
+     * the {@code orElse} backwards.
+     *
+     * @param configured the policy in force for this server, read from the current configuration
+     * @return this rig's own policy if it declared one, otherwise {@code configured}
+     */
+    public @NotNull AnimationOwnership animationOwnershipOr(@NotNull AnimationOwnership configured) {
+        return this.animationOwnership != null ? this.animationOwnership : configured;
+    }
+
+    /**
+     * What this rig says about walking, or {@link AuthoredGait#UNSTATED} if it says nothing.
+     *
+     * <p>A <em>description</em>, not a gait: it holds bone names and limb geometry, and the layer that
+     * binds a model turns it into a {@link pandastic.studio.models.api.locomotion.LocomotionBinding} per
+     * model — one of those owns mutable state, so it cannot be shared the way a rig is.
+     *
+     * <p>Every bone it names is guaranteed to exist in this rig; {@link Builder#build()} refuses one
+     * that does not. What is <em>not</em> guaranteed is that the bone exists in the model, like every
+     * other name in a rig: that is resolved once, at bind time, against the live model.
+     */
+    public @NotNull AuthoredGait gait() {
+        return this.gait;
+    }
+
+    /**
      * Where riders sit, in the order the rig declared them — which is the order they are offered, so
      * that two servers with the same file seat their players the same way.
      *
@@ -353,7 +431,20 @@ public final class Rig {
         private @NotNull RigKind kind = RigKind.CREATURE;
 
         private @NotNull RigClips clips = RigClips.NONE;
+
+        /**
+         * Seeded {@link AuthoredGait#UNSTATED}, which is a rig that has said nothing about walking
+         * rather than a rig that walks a particular way.
+         */
+        private @NotNull AuthoredGait gait = AuthoredGait.UNSTATED;
+
         private final @NotNull List<RigSeat> seats = new ArrayList<>();
+
+        /**
+         * Null until {@link #animationOwnership(AnimationOwnership)} is called, which is the rig saying
+         * nothing rather than the rig asking for the default. See {@link Rig#animationOwnership()}.
+         */
+        private @Nullable AnimationOwnership animationOwnership;
 
         /**
          * The operator's seat limits, which only a builder that is given seats needs.
@@ -396,8 +487,34 @@ public final class Rig {
         }
 
         /** Binds the model's own animation clips to locomotion states. */
+        /**
+         * Declares what this rig wants done with its own {@code animation-owned} bones, overriding the
+         * server-wide policy.
+         *
+         * <p>Not calling this at all is <strong>not</strong> the same as passing
+         * {@link AnimationOwnership#RENDERER}; see {@link Rig#animationOwnership()} for why the absence
+         * of a statement has to stay representable.
+         */
+        public @NotNull Builder animationOwnership(@NotNull AnimationOwnership ownership) {
+            this.animationOwnership = Objects.requireNonNull(ownership, "ownership");
+            return this;
+        }
+
         public @NotNull Builder clips(@NotNull RigClips clips) {
             this.clips = clips;
+            return this;
+        }
+
+        /**
+         * States what this rig says about walking.
+         *
+         * <p>Whether every bone it names exists is checked at {@link #build()} rather than here, so a
+         * caller may set the gait and the bones in either order — the same arrangement {@link #kind(RigKind)}
+         * and {@link #seat(RigSeat)} have, and necessary for the loader, which reads the top of a file
+         * before it reads the bones.
+         */
+        public @NotNull Builder gait(@NotNull AuthoredGait gait) {
+            this.gait = gait;
             return this;
         }
 
@@ -559,12 +676,25 @@ public final class Rig {
         /**
          * Validates and freezes the rig.
          *
-         * @throws IllegalArgumentException if the rig has no bones, or if it carries seats without being
-         *                                 a {@link RigKind#VEHICLE}
+         * @throws IllegalArgumentException if the rig has no bones, if it carries seats without being a
+         *                                 {@link RigKind#VEHICLE}, or if its gait names a bone this rig
+         *                                 does not declare
          */
         public @NotNull Rig build() {
             if (this.bones.isEmpty()) {
                 throw new IllegalArgumentException("Rig '" + this.name + "' has no bones");
+            }
+            for (final Map.Entry<GaitRole, String> role : this.gait.roles().entrySet()) {
+                if (!this.indexByName.containsKey(normalise(role.getValue()))) {
+                    // Checked here rather than left to the binding layer because the failure is
+                    // otherwise invisible until a model spawns: the binding resolves role names against
+                    // the rig, so an undeclared bone is a role that silently never moves.
+                    throw new IllegalArgumentException(
+                            "Rig '" + this.name + "': the gait gives " + role.getKey() + " to bone '"
+                                    + role.getValue() + "', which this rig does not declare. A gait role"
+                                    + " names a bone of this rig, and a rig only declares the bones it"
+                                    + " drives.");
+                }
             }
             if (!this.seats.isEmpty() && !this.kind.permitsSeats()) {
                 // Not silently dropped and not silently promoted to a vehicle. Either would make the
@@ -578,7 +708,8 @@ public final class Rig {
             }
             return new Rig(this.name, this.modelId, this.kind, this.bones,
                     Collections.unmodifiableMap(this.indexByName), this.armSwingAxis,
-                    this.handSwingAxis, this.seats, this.clips);
+                    this.handSwingAxis, this.seats, this.clips, this.gait,
+                    this.animationOwnership);
         }
     }
 }

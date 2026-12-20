@@ -37,6 +37,15 @@ final class FakeVehicleHost implements VehicleHost {
     private final @NotNull UUID rootId = UUID.randomUUID();
     private final @NotNull List<String> journal = new ArrayList<>();
 
+    /**
+     * Which world this host claims to be in, or none.
+     *
+     * <p>Null by default, which is the seam's own default and means "makes no claim": every test written
+     * before a relocation could be refused for naming another world therefore describes the behaviour it
+     * was written against. A test about that refusal sets it.
+     */
+    private @Nullable UUID worldId;
+
     private boolean owned = true;
     private boolean alive = true;
     private boolean localMove = true;
@@ -54,6 +63,45 @@ final class FakeVehicleHost implements VehicleHost {
     private double z;
     private float yaw;
 
+    /**
+     * What {@link #readInto} reports for the root's support, in call order; the last answer repeats.
+     *
+     * <p>An array rather than a flag because the claim worth pinning is that the control step reads the
+     * platform's ground state from the <em>first</em> {@code readInto} of the step and never from the one
+     * taken after the move — our own in-place write clobbers the real flag, so a later read is this
+     * layer's own answer handed back. A single flag cannot tell those two apart; two scripted answers
+     * can. Defaults to one {@code true}, which is what every test written before the flag existed means.
+     */
+    private boolean[] onGroundAnswers = {true};
+
+    private int readIntoCount;
+
+    /** How many times the root's fall distance was forgotten, which only an airborne step does. */
+    private int fallDistanceClears;
+
+    /**
+     * What the root's own physics is about to do to it vertically, in blocks per tick.
+     *
+     * <p>Zero by default, so every test written before the seat carry existed describes the behaviour it
+     * was written against. A test about a flight sets it to a plausible fall — the platform's recurrence
+     * is {@code v ← (v − 0.08) · 0.98} from a grounded {@code −0.0784}, so {@code −0.3} is about four
+     * ticks in — and asserts that the seat target carries it.
+     */
+    private double verticalVelocity;
+
+    /** How many times the pending vertical movement was asked for, which only an airborne step does. */
+    private int verticalVelocityReads;
+
+    /**
+     * Every launch this host was handed, in order.
+     *
+     * <p>A list rather than a count, because the claim worth pinning is that a launch happens
+     * <em>exactly once</em> per flight with the value the plan decided — a count could not tell one
+     * correct launch from two halves of one, and a single field could not tell a second launch mid-fall
+     * from the first being repeated.
+     */
+    private final @NotNull List<Double> launches = new ArrayList<>();
+
     /** Whether this host has any terrain to report, which a host with no world does not. */
     private boolean terrainKnown;
 
@@ -62,7 +110,17 @@ final class FakeVehicleHost implements VehicleHost {
 
     private double surfaceY;
     private double surfaceYAhead;
+
+    /** How far away the scripted column ahead is, which a real probe decides by walking. */
+    private double aheadRunBlocks = TerrainSample.PROBE_RUN_BLOCKS;
+
+    /** How much room is left before the box touches it, or no statement at all. */
+    private double aheadClearanceBlocks = TerrainSample.NO_CLEARANCE;
+
     private int probeCount;
+
+    /** The run the caller last asked for, which is the derivation a test about look-ahead checks. */
+    private float lastRunBlocks;
 
     /**
      * The buffer the last probe was handed, kept by reference on purpose.
@@ -101,12 +159,48 @@ final class FakeVehicleHost implements VehicleHost {
     }
 
     @Override
+    public @Nullable UUID worldId() {
+        return this.worldId;
+    }
+
+    @Override
     public boolean readInto(@NotNull VehicleSample sample) {
         if (!this.alive) {
             return false;
         }
-        sample.set(this.x, this.y, this.z, this.yaw);
+        final int call = this.readIntoCount++;
+        sample.set(this.x, this.y, this.z, this.yaw,
+                this.onGroundAnswers[Math.min(call, this.onGroundAnswers.length - 1)]);
         return true;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Journals the figure and <strong>stores it as the pending vertical movement</strong>, which is
+     * what the real host does: the launch is written into the root's own delta, so a read of that delta
+     * later in the same step answers the launch rather than whatever was pending before it. That is the
+     * one behaviour a seat test depends on and the one an ordering test can see.
+     */
+    @Override
+    public boolean launchVertical(double blocksPerTick) {
+        this.launches.add(blocksPerTick);
+        this.verticalVelocity = blocksPerTick;
+        this.journal.add("launchVertical:" + blocksPerTick);
+        return true;
+    }
+
+    @Override
+    public double verticalVelocityBlocksPerTick() {
+        this.verticalVelocityReads++;
+        this.journal.add("verticalVelocity");
+        return this.verticalVelocity;
+    }
+
+    @Override
+    public void clearFallDistance() {
+        this.fallDistanceClears++;
+        this.journal.add("clearFallDistance");
     }
 
     /**
@@ -114,23 +208,33 @@ final class FakeVehicleHost implements VehicleHost {
      *
      * <p>A scripted hillside. Three states are reachable and all three are real: a reading taken, a
      * reading whose column ahead was refused because another region owns it, and no reading at all. The
-     * journal line carries the reach, because the reach is derived from the profile and a test about that
-     * derivation has nothing else to look at.
+     * journal line carries the reach and the run, because both are derived by the caller — from the
+     * profile's step height and from the vehicle's own speed — and a test about either derivation has
+     * nothing else to look at.
+     *
+     * <p>The run the caller asked for is <em>not</em> what the scripted answer is placed at: a fake has
+     * one hillside and reports it at whichever run it was told to, through {@link #aheadAt}. Defaulting
+     * to one column and no clearance is what keeps every test written before the walk existed describing
+     * the reading it was written against.
      */
     @Override
     public boolean probeTerrain(
             @NotNull TerrainSample sample,
             float reachBlocks,
-            float headingDegrees
+            float headingDegrees,
+            float runBlocks
     ) {
         this.journal.add("probe:" + reachBlocks);
+        this.journal.add("run:" + runBlocks);
         this.probeCount++;
+        this.lastRunBlocks = runBlocks;
         this.lastProbed = sample;
         if (!this.terrainKnown) {
             sample.unavailable();
             return false;
         }
-        sample.set(this.y, this.surfaceY, this.aheadKnown, this.surfaceYAhead);
+        sample.set(this.y, this.surfaceY, this.aheadKnown, this.surfaceYAhead,
+                this.aheadRunBlocks, this.aheadClearanceBlocks);
         return true;
     }
 
@@ -300,6 +404,12 @@ final class FakeVehicleHost implements VehicleHost {
         return this;
     }
 
+    /** Gives this host a world to claim, so a cross-world destination can be refused. */
+    FakeVehicleHost inWorld(@Nullable UUID value) {
+        this.worldId = value;
+        return this;
+    }
+
     FakeVehicleHost alive(boolean value) {
         this.alive = value;
         return this;
@@ -308,6 +418,63 @@ final class FakeVehicleHost implements VehicleHost {
     FakeVehicleHost localMove(boolean value) {
         this.localMove = value;
         return this;
+    }
+
+    /**
+     * Whether this host reports the root as standing on something, for every read from now on.
+     *
+     * <p>Resets the read counter, so a test may set it after the priming step and have the next step's
+     * first read be the first scripted one.
+     */
+    FakeVehicleHost onGround(boolean value) {
+        return onGroundPerRead(value);
+    }
+
+    /**
+     * What to report for the root's support, one answer per {@link #readInto}; the last one repeats.
+     *
+     * <p>Two answers is the interesting case: a step reads the flag once, at the top, and reads the
+     * position again after the move. See the field.
+     */
+    FakeVehicleHost onGroundPerRead(boolean... answers) {
+        if (answers.length == 0) {
+            throw new IllegalArgumentException("A host has to answer something about its own support");
+        }
+        this.onGroundAnswers = answers.clone();
+        this.readIntoCount = 0;
+        return this;
+    }
+
+    /** How many times the root was read, so a test can assert it was read exactly once. */
+    int readIntoCount() {
+        return this.readIntoCount;
+    }
+
+    /** How many times the root's fall distance was forgotten. */
+    int fallDistanceClears() {
+        return this.fallDistanceClears;
+    }
+
+    /**
+     * What the root's own physics is about to do to it vertically, from now on.
+     *
+     * <p>Note that the real thing reports this whatever the root is doing — a grounded root carries the
+     * {@code −0.0784} its own landing collision is about to discard — so a test may set it and then
+     * assert that a grounded step does not read it.
+     */
+    FakeVehicleHost verticalVelocity(double blocksPerTick) {
+        this.verticalVelocity = blocksPerTick;
+        return this;
+    }
+
+    /** How many times the pending vertical movement was asked for. */
+    int verticalVelocityReads() {
+        return this.verticalVelocityReads;
+    }
+
+    /** Every launch this host was handed, in order. */
+    @NotNull List<Double> launches() {
+        return List.copyOf(this.launches);
     }
 
     FakeVehicleHost clientSteered(boolean value) {
@@ -393,9 +560,32 @@ final class FakeVehicleHost implements VehicleHost {
         return this;
     }
 
+    /**
+     * Places the scripted column ahead at a distance, with a clearance to its near face.
+     *
+     * <p>What a real probe works out by walking columns and crossing faces; here it is scripted, so that
+     * a test about the climb's duration can say "the step is two blocks off and the box has one and a
+     * half to go" without a world. Both default to one column and no clearance at all, which is the
+     * reading every test written before the walk existed describes.
+     *
+     * @param runBlocks       how far along the heading the column ahead is
+     * @param clearanceBlocks how far the box may still travel before touching it, or
+     *                        {@link TerrainSample#NO_CLEARANCE}
+     */
+    FakeVehicleHost aheadAt(double runBlocks, double clearanceBlocks) {
+        this.aheadRunBlocks = runBlocks;
+        this.aheadClearanceBlocks = clearanceBlocks;
+        return this;
+    }
+
     /** How many times a terrain probe was asked for, so a test can assert it was not. */
     int probeCount() {
         return this.probeCount;
+    }
+
+    /** How far ahead the caller last asked this host to look, in blocks. */
+    float lastRunBlocks() {
+        return this.lastRunBlocks;
     }
 
     /** Forgets the count, for a test whose subject is the readings of one stretch of driving. */

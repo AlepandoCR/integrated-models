@@ -47,19 +47,28 @@ public interface RiderInputSource {
     /**
      * What {@code rider} is asking for right now.
      *
+     * <p>Reports what the player is holding for as long as they hold it, with no time limit: a client
+     * sends its input only when it changes, so anything that expired a held key on age would stop a
+     * steadily-driven vehicle. A client that disconnects mid-key never sends the release either, and
+     * that is answered where it can be answered — the controller drops a player who leaves the server,
+     * and {@link VehicleSeats#readInputs} declines to read a rider who is no longer online.
+     *
      * @param rider whose input to read
      * @return the published snapshot, or {@link InputSnapshot#IDLE} when nothing is known. Never
-     *         {@code null}: a player whose client disconnected mid-key never sends the release, and the
-     *         controller's own answer past its staleness window is {@code IDLE} rather than a key held
-     *         forever
+     *         {@code null}
      */
     @NotNull InputSnapshot snapshot(@NotNull Player rider);
 
     /**
      * The controller, which is the production source.
      *
-     * <p>Its snapshots are published immutable values handed over by reference, so reading one per
-     * occupied seat per step allocates nothing.
+     * <p>Its snapshots are published immutable values, so nothing here builds one: what a read costs is
+     * at most the restamp that makes a hold duration grow — one small record for a rider who is pressing
+     * something, and <em>nothing at all</em> for a rider who is not, since
+     * {@code InputSnapshot.observedAt} answers the same object when no key is down. So an idle seat is
+     * free and an occupied one costs one object per control step, which is still an order less than the
+     * fallback below: that one allocates a snapshot <em>and</em> two twelve-element arrays, for every
+     * seat, every step, whether or not anybody is touching the controls.
      *
      * @param controller the input layer
      * @return the source
@@ -78,10 +87,11 @@ public interface RiderInputSource {
      * {@link InputKey#USE} sees nothing and a {@code hold} never matches. What does work is the
      * steering, which is the half a vehicle cannot do without.
      *
-     * <p>Allocates a timing-free snapshot per call, which is why it is the fallback and not the default
-     * on a server that has a controller. The arrays are two twelve-element longs; at one per occupied
-     * seat per control step that is small and measurable, and the right fix is to wire the controller
-     * rather than to cache here — a cache would hand a step a value from the previous one.
+     * <p>Allocates a timing-free snapshot per call <em>unconditionally</em>, which is part of why it is
+     * the fallback and not the default on a server that has a controller. The arrays are two
+     * twelve-element longs; at one per occupied seat per control step that is small and measurable, and
+     * the right fix is to wire the controller rather than to cache here — a cache would hand a step a
+     * value from the previous one.
      *
      * @param host the root entity's seam, whose {@code intentOf} retains the flags
      * @return the source

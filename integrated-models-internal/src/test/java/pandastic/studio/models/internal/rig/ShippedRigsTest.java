@@ -35,9 +35,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * on a creature or a physics profile on an animation-owned bone, and the whole suite would stay green —
  * the defect would first appear in a server log, as a warning nobody is watching for.
  *
- * <p>These seven files are the product: they are copied into a server's data folder and they are the
+ * <p>These files are the product: they are copied into a server's data folder and they are the
  * only rigs anyone has seen a model wear. A warning on one of them is a real defect, which is why this
- * suite asserts the empty list rather than merely that the rig loaded.
+ * suite asserts the empty list rather than merely that the rig loaded. The suite discovers them by
+ * listing the folder, so adding a rig enrolls it automatically rather than needing a count updated here.
  *
  * <h2>Why the real configuration, not {@code RigFixtures}</h2>
  * Because the bounds are what decide whether a coefficient in one of these files is honoured or

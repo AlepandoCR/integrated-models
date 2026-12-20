@@ -60,6 +60,30 @@ final class ConfigFixture {
     }
 
     /**
+     * Appends {@code lines} to a configuration file that already exists.
+     *
+     * <p>For the one fixture {@link #write} cannot express: a file that is <em>complete</em> and also
+     * holds something this version does not declare, which is what an upgraded server's file looks like
+     * after a key has been removed. Writing a complete file by hand would mean restating every declared
+     * key, so the fixture lets the service write it and then adds the retired line.
+     *
+     * @param directory the directory the service was pointed at
+     * @param file      which file to extend
+     * @param lines     the YAML lines to add
+     */
+    static void append(@NotNull Path directory, @NotNull ConfigFile file, String @NotNull ... lines) {
+        final StringBuilder content = new StringBuilder(read(directory, file));
+        for (final String line : lines) {
+            content.append(line).append(System.lineSeparator());
+        }
+        try {
+            Files.writeString(directory.resolve(file.fileName()), content.toString());
+        } catch (final IOException exception) {
+            throw new UncheckedIOException("Could not extend the fixture " + file.fileName(), exception);
+        }
+    }
+
+    /**
      * The contents of a written configuration file.
      *
      * @param directory the directory the service was pointed at

@@ -69,39 +69,33 @@ public interface InputSettings {
     /**
      * Shortest interval at which a still-matching combination is dispatched again, in milliseconds.
      *
-     * <p>A held combination matches on every publication, and for a movement key that is every client
-     * tick — so without this a handler bound to "sneak held" runs twenty times a second for every
-     * player holding sneak. The first match always fires immediately; this only bounds the repeats.
+     * <p>A weak combination keeps matching across a whole run of input changes — "sneak held" stays
+     * true while the player taps, turns and jumps — so without this a handler bound to it runs on every
+     * one of them. The first match always fires immediately; this only bounds the repeats.
      *
-     * <p>Raising it is the cheapest way to cut the cost of a plugin that binds several held
-     * combinations. Lowering it towards one client tick makes a held binding behave like a per-tick
-     * poll, which is what the snapshot is for and is better done by polling.
+     * <p>What it is not is a timer. Every dispatch is reached from an input <em>change</em>, so a
+     * combination that keeps matching while the player holds perfectly still is dispatched once and not
+     * again until something moves. A consumer that wants "fire every so often for as long as this is
+     * held" is describing a poll, and should read the snapshot from its own step.
+     *
+     * <p>Raising it is the cheapest way to cut the cost of a plugin that binds several weak
+     * combinations. Lowering it towards zero makes every change of a player's input a dispatch.
      *
      * @return the repeat interval, in milliseconds
      */
-    @ConfigValue(comment = "Shortest interval at which a still-matching combination is dispatched again, in milliseconds. A held combination matches every client tick, so without this a 'sneak held' handler runs twenty times a second. The first match always fires immediately.")
+    @ConfigValue(comment = "Shortest interval at which a still-matching combination is dispatched again, in milliseconds. 'Sneak held' keeps matching while the player taps, turns and jumps, so without this the handler runs on every one of those. The first match always fires immediately. It is not a timer: every dispatch comes from an input change, so a consumer wanting a repeat while nothing moves should poll the snapshot instead.")
     default int repeatIntervalMillis() {
         return 250;
     }
 
-    /**
-     * How long after the last observation a player's input stops being trusted, in milliseconds.
-     *
-     * <p>Not a performance figure, a correctness one. A client that disconnects or freezes mid-key
-     * never sends the release, so the last state the server saw has that key held — forever. Anything
-     * polling it would keep driving a vehicle with nobody at the controls. Past this window the
-     * controller answers "nothing held" instead.
-     *
-     * <p>The trade is against a legitimately idle player: the client only sends input when it changes,
-     * so a player holding forward steadily and smoothly can go a while without a new observation. Too
-     * low and that player's vehicle stutters; too high and a dropped connection keeps driving.
-     *
-     * @return the staleness window, in milliseconds
-     */
-    @ConfigValue(comment = "How long after the last observation a player's input stops being trusted, in milliseconds. A client that disconnects mid-key never sends the release, so without this a dropped connection drives a vehicle forever. Too low and a steadily-held key stutters, because the client only sends input when it changes.")
-    default int staleAfterMillis() {
-        return 1_500;
-    }
+    // There is deliberately no staleAfterMillis. It existed until 2.0.0, defaulting to 1500, and it is
+    // removed rather than retuned: the age it measured was the age of the last input *change* — nothing
+    // publishes while a key is merely held down — so a rider holding forward and left lost throttle,
+    // steering and boost a second and a half in, and got all three back the instant they pressed
+    // anything else. No value could have separated "held steadily" from "client gone", because at the
+    // packet level both are the absence of a packet. The hazard it was aimed at is real and is now
+    // covered by events that can tell the two apart: the player leaving the server, the player dying,
+    // and the seat emptying. See InputRuntime and PlayerInputController#snapshot.
 
     /**
      * How long a momentary input stays visible to a polling reader, in milliseconds.

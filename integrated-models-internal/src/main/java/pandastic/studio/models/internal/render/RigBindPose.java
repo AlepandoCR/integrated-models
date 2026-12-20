@@ -3,6 +3,7 @@ package pandastic.studio.models.internal.render;
 import org.jetbrains.annotations.NotNull;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
+import pandastic.studio.models.api.rig.AnimationOwnership;
 import pandastic.studio.models.api.pose.Pose;
 import pandastic.studio.models.api.rig.Rig;
 import pandastic.studio.models.api.rig.RigBone;

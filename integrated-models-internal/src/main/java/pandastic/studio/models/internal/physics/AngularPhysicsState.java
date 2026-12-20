@@ -54,6 +54,27 @@ final class AngularPhysicsState implements PhysicsState {
     /** Pose bone index of each entry. */
     private final int[] bone;
 
+    /**
+     * Entry index keyed by pose bone index, {@code -1} for a bone this state does not simulate.
+     *
+     * <p>Kept past construction — where it is built for the chain walk — because
+     * {@link #suspend(int)} and {@link #resumeFrom(int, float, float, float)} are addressed by
+     * <em>pose</em> bone index: the layer that holds a bone knows the rig, not this state's entry
+     * numbering. A scan of {@link #bone} per call would be correct too, but the map is already paid for.
+     */
+    private final int[] entryOfBone;
+
+    /**
+     * Per entry: whether something outside the physics is holding this bone.
+     *
+     * <p>Set by {@link #suspend(int)} and read by the solver, which skips a suspended entry's
+     * integration while still keeping its {@link #parentPrevious} baseline current. Cleared by
+     * {@link #resumeFrom} and by {@link #reset()} — the latter because a reset state describes a model
+     * at its authored rest with nothing known about it, and inventing a suspension there would mean a
+     * rebuilt state silently kept a hold the layer that owns holds would never be asked about again.
+     */
+    private final boolean[] suspended;
+
     /** Pose bone indices whose rotations carry each entry. */
     private final int[][] ancestors;
 
@@ -93,6 +114,7 @@ final class AngularPhysicsState implements PhysicsState {
         this.ancestors = new int[this.entryCount][];
         this.chainParent = new int[this.entryCount];
         this.profiles = new PhysicsProfile[this.entryCount];
+        this.suspended = new boolean[this.entryCount];
 
         // Entry index keyed by pose bone index, so a bone's nearest simulated ancestor is one walk up
         // the parent chain rather than a scan. -1 for bones that are not simulated.
@@ -101,6 +123,7 @@ final class AngularPhysicsState implements PhysicsState {
         for (int entry = 0; entry < this.entryCount; entry++) {
             entryOfBone[entries[entry]] = entry;
         }
+        this.entryOfBone = entryOfBone;
 
         for (int entry = 0; entry < this.entryCount; entry++) {
             final int boneIndex = entries[entry];
@@ -169,13 +192,97 @@ final class AngularPhysicsState implements PhysicsState {
         this.lastMaxChange = maxChange;
     }
 
+    /** Whether entry {@code entry} is suspended. Entry-indexed, for the solver's inner loop. */
+    boolean isEntrySuspended(int entry) {
+        return this.suspended[entry];
+    }
+
     @Override
     public void reset() {
         java.util.Arrays.fill(this.angle, 0F);
         java.util.Arrays.fill(this.velocity, 0F);
         java.util.Arrays.fill(this.parentPrevious, 0F);
+        java.util.Arrays.fill(this.suspended, false);
         this.accumulator = 0F;
         this.lastMaxChange = 0F;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Zeroes the entry's offset and velocity on the way in, so the pose carries only what the layer
+     * holding the bone wrote. Doing it here rather than letting the solver decay it is what makes the
+     * hold absolute: the bone goes where the hand put it, not to the hand's angle plus whatever the
+     * spring happened to have wound up.
+     *
+     * <p>Idempotent — a second call on an already suspended entry re-zeroes two values that are already
+     * zero and returns, which is what lets the caller assert the suspension every step.
+     */
+    @Override
+    public boolean suspend(int boneIndex) {
+        final int entry = entryOf(boneIndex);
+        if (entry < 0) {
+            return false;
+        }
+        this.suspended[entry] = true;
+        final int slot = entry * RotationAxis.COUNT;
+        for (int axis = 0; axis < RotationAxis.COUNT; axis++) {
+            this.angle[slot + axis] = 0F;
+            this.velocity[slot + axis] = 0F;
+        }
+        return true;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The angle is clamped into the entry's own limits, which were resolved at construction and
+     * already include whatever cone a cloth profile carries. A non-finite seed is treated as zero rather
+     * than refused: the caller is the api layer, which has already rejected a {@code NaN} on the calling
+     * thread, so anything arriving here is a defect further in and the recoverable answer is the rest
+     * pose rather than a poisoned state.
+     */
+    @Override
+    public boolean resumeFrom(int boneIndex, float pitchRadians, float yawRadians, float rollRadians) {
+        final int entry = entryOf(boneIndex);
+        if (entry < 0) {
+            return false;
+        }
+        this.suspended[entry] = false;
+        final int slot = entry * RotationAxis.COUNT;
+        seed(slot, pitchRadians);
+        seed(slot + 1, yawRadians);
+        seed(slot + 2, rollRadians);
+        return true;
+    }
+
+    @Override
+    public boolean isSuspended(int boneIndex) {
+        final int entry = entryOf(boneIndex);
+        return entry >= 0 && this.suspended[entry];
+    }
+
+    /** One axis of a resumed entry: continuous angle, no velocity, inside the authored limits. */
+    private void seed(int index, float radians) {
+        final float seeded = Float.isFinite(radians) ? radians : 0F;
+        this.angle[index] = Math.clamp(seeded, this.limitMin[index], this.limitMax[index]);
+        // Zero, never preserved. A velocity stored before a hold describes motion that was interrupted,
+        // and a spring resumed with it kicks in a direction nothing commanded. See PhysicsState.
+        this.velocity[index] = 0F;
+    }
+
+    /**
+     * Entry index of pose bone {@code boneIndex}, or {@code -1}.
+     *
+     * <p>Index-tolerant on purpose: the holding layer addresses bones of the <em>rig</em>, and a bone the
+     * rig declares outside this state's range — or no rig bone at all — is simply not simulated, which is
+     * an answer rather than an error.
+     */
+    private int entryOf(int boneIndex) {
+        if (boneIndex < 0 || boneIndex >= this.entryOfBone.length) {
+            return -1;
+        }
+        return this.entryOfBone[boneIndex];
     }
 
     @Override

@@ -26,4 +26,15 @@ public final class ComponentSimulationLogger implements SimulationLogger {
     public void error(@NotNull String message, @NotNull Throwable thrown) {
         this.delegate.error(Component.text(message, NamedTextColor.RED), thrown);
     }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>INFO and uncoloured: a note is an observation an operator was asked to collect, not a fault, and
+     * painting it red would make a bounded diagnostic read as two dozen errors.
+     */
+    @Override
+    public void note(@NotNull String message) {
+        this.delegate.info(Component.text(message));
+    }
 }

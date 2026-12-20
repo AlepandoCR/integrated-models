@@ -155,6 +155,45 @@ public interface AiHost {
      */
     @NotNull List<Player> playersWithin(double radiusBlocks);
 
+    /**
+     * Asks the creature to walk to {@code destination} at {@code speedMultiplier} times its own speed.
+     *
+     * <p>Owning-thread only. One of the three writes an {@link pandastic.studio.models.api.ai.AiIntent}
+     * becomes; see {@link IntentDriver} for why applying an intent is this plugin's job rather than a
+     * consumer's.
+     *
+     * @param destination     where to walk to
+     * @param speedMultiplier a multiplier on the creature's own movement speed; finite and non-negative
+     * @return whether a path was found and taken. {@code false} is ordinary and not a failure: a
+     *         destination with no route to it is a destination the creature cannot reach
+     */
+    boolean moveTo(@NotNull AiPoint destination, double speedMultiplier);
+
+    /**
+     * Stops the creature following whatever path it has.
+     *
+     * <p>Owning-thread only. Asking a creature with no path to stop is free and the implementation checks
+     * rather than asking the platform every tick — which matters because the common case for a driven
+     * creature is an intent with no move target at all.
+     *
+     * @return whether there was a path to stop
+     */
+    boolean stopMoving();
+
+    /**
+     * Turns the creature to face {@code target}.
+     *
+     * <p>Owning-thread only, and the one write on this seam that is <strong>not</strong> stopped by the
+     * creature being made unaware. The platform's own look call writes the pitch, the yaw, the head yaw
+     * and both previous-tick values directly and never touches the look control, so it turns the creature
+     * immediately whatever the creature's own tick is or is not doing. That measured fact is the whole
+     * reason this plugin owns the intent driver for anything it has to be able to hold still: a hold
+     * cannot be proved while the code that turns the creature lives in another plugin.
+     *
+     * @param target where to look
+     */
+    void lookAt(@NotNull AiPoint target);
+
     /** This creature in one short phrase, for a log line or a failure message. */
     @NotNull String describe();
 }

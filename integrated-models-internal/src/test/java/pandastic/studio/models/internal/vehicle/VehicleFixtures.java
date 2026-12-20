@@ -1,5 +1,6 @@
 package pandastic.studio.models.internal.vehicle;
 
+import org.bukkit.plugin.Plugin;
 import org.jetbrains.annotations.NotNull;
 import pandastic.studio.models.api.rig.ProfileBounds;
 import pandastic.studio.models.api.rig.Rig;
@@ -8,12 +9,21 @@ import pandastic.studio.models.api.rig.RigKind;
 import pandastic.studio.models.api.rig.RigSeat;
 import pandastic.studio.models.api.rig.SeatBounds;
 import pandastic.studio.models.api.vehicle.ControlScheme;
+import pandastic.studio.models.api.vehicle.MotorBounds;
+import pandastic.studio.models.api.vehicle.MotorResponse;
 import pandastic.studio.models.api.vehicle.TerrainBounds;
 import pandastic.studio.models.api.vehicle.TerrainResponse;
 import pandastic.studio.models.api.vehicle.VehicleBounds;
 import pandastic.studio.models.api.vehicle.VehicleKind;
+import pandastic.studio.models.api.vehicle.Vehicle;
 import pandastic.studio.models.api.vehicle.VehicleProfile;
+import pandastic.studio.models.api.vehicle.VehicleRiderView;
+import pandastic.studio.models.api.vehicle.VehicleSeat;
+import pandastic.studio.models.api.vehicle.VehicleState;
+import pandastic.studio.models.api.vehicle.VehicleSteering;
 import pandastic.studio.models.internal.sim.SimulationClock;
+
+import java.lang.reflect.Proxy;
 
 /**
  * The rig, bounds, profile and settings the vehicle tests in this package share.
@@ -38,8 +48,49 @@ final class VehicleFixtures {
     static final @NotNull TerrainBounds TERRAIN_BOUNDS =
             new TerrainBounds(30F, 25F, 20F, 1F, 8, 0.05F);
 
+    /**
+     * Ceilings wide enough for any profile a test here describes.
+     *
+     * <p>The drift ceiling is three rather than the shipped two, for the reason every other figure in
+     * this class is unusual: a test that happened to agree with the production default could not tell a
+     * layer that reads its bounds from one that hardcodes them. Note that it also has to be above one,
+     * or every drifting fixture in this package would be refused before the layer under test ran.
+     */
     static final @NotNull VehicleBounds VEHICLE_BOUNDS =
-            new VehicleBounds(2F, 1F, 45F, 4F, TERRAIN_BOUNDS);
+            new VehicleBounds(2F, 1F, 45F, 4F, 3F, TERRAIN_BOUNDS);
+
+    /** Heat ratio ceilings wide enough for any motor a test here describes. */
+    static final @NotNull MotorBounds MOTOR_BOUNDS = new MotorBounds(2F, 4F);
+
+    /**
+     * {@link #VEHICLE_BOUNDS} again, admitting a motor and a profile that keeps an eighth of its turn
+     * rate at top speed.
+     *
+     * <p>Note that {@link #VEHICLE_BOUNDS} is the six-argument compatibility form and therefore carries
+     * {@link VehicleBounds#NO_MOTOR}, which admits no furnace at all — so a test that needs one has to
+     * say so through these.
+     */
+    static final @NotNull VehicleBounds HOT_VEHICLE_BOUNDS =
+            new VehicleBounds(2F, 1F, 45F, 4F, 3F, 0.125F, TERRAIN_BOUNDS, MOTOR_BOUNDS);
+
+    /**
+     * {@link #TERRAIN_BOUNDS} again, permitting a launch.
+     *
+     * <p>Needed as its own constant rather than widened in place, and that is the point of it: the
+     * six-argument {@code TerrainBounds} form supplies a launch ceiling of <strong>zero</strong>, so
+     * every existing fixture here refuses a launching response and goes on proving that the grounded
+     * path is untouched. A test about a jump has to say so.
+     *
+     * <p>One rather than something odd, because this is the one ceiling whose own upper bound is one —
+     * the api refuses an efficiency above it — so "wide enough for any response a test here describes"
+     * and "the production default" are the same number and there is no third value to pick.
+     */
+    static final @NotNull TerrainBounds LAUNCH_TERRAIN_BOUNDS =
+            new TerrainBounds(30F, 25F, 20F, 1F, 8, 0.05F, 1F);
+
+    /** {@link #HOT_VEHICLE_BOUNDS} again, with the terrain ceilings that permit a launch. */
+    static final @NotNull VehicleBounds LAUNCH_VEHICLE_BOUNDS =
+            new VehicleBounds(2F, 1F, 45F, 4F, 3F, 0.125F, LAUNCH_TERRAIN_BOUNDS, MOTOR_BOUNDS);
 
     /** Four seats and a blocks-sized trim, so neither ceiling is the thing a seat test is about. */
     static final @NotNull SeatBounds SEAT_BOUNDS = new SeatBounds(4, 2F);
@@ -150,6 +201,66 @@ final class VehicleFixtures {
     }
 
     /**
+     * {@link #terrainProfile} again, keeping only a quarter of its turn rate at its top speed of one.
+     *
+     * <p>A quarter so the arithmetic is exact in binary: the authority at half speed is
+     * {@code 1 - 0.5 x 0.75 = 0.625} and the rate in force there is 6.25 degrees a tick.
+     *
+     * @param kind    the medium, which selects the terms honoured
+     * @param terrain the ceilings, which must be inside {@link #TERRAIN_BOUNDS}
+     */
+    static @NotNull VehicleProfile heavySteeringProfile(
+            @NotNull VehicleKind kind,
+            @NotNull TerrainResponse terrain
+    ) {
+        return VehicleProfile.builder(HOT_VEHICLE_BOUNDS)
+                .forwardSpeed(1F)
+                .reverseSpeed(0.5F)
+                .acceleration(0.25F)
+                .braking(0.5F)
+                .friction(0.5F)
+                .turnRate(10F)
+                .driftTurn(2F)
+                .driftMinSpeed(0.1F)
+                .turnAuthority(0.25F)
+                .kind(kind)
+                .terrain(terrain)
+                .build();
+    }
+
+    /**
+     * {@link #terrainProfile} again, with a furnace that doubles the acceleration at full heat.
+     *
+     * <p>Two rather than the sled's figure because it has to be exact in binary, and the acceleration
+     * is the only term the pitch denominator reads.
+     *
+     * @param kind    the medium, which selects the terms honoured
+     * @param terrain the ceilings, which must be inside {@link #TERRAIN_BOUNDS}
+     */
+    static @NotNull VehicleProfile motoredProfile(
+            @NotNull VehicleKind kind,
+            @NotNull TerrainResponse terrain
+    ) {
+        return VehicleProfile.builder(HOT_VEHICLE_BOUNDS)
+                .forwardSpeed(1F)
+                .reverseSpeed(0.5F)
+                .acceleration(0.25F)
+                .braking(0.5F)
+                .friction(0.5F)
+                .turnRate(10F)
+                .kind(kind)
+                .terrain(terrain)
+                .motor(MotorResponse.builder()
+                        .throttleHeat(0.004F)
+                        .coastCool(0.002F)
+                        .brakeCool(0.012F)
+                        .speedMultiplier(1.5F)
+                        .torqueMultiplier(2F)
+                        .build())
+                .build();
+    }
+
+    /**
      * {@link #strafingProfile()} with a kind and a terrain response, for the bank's other denominator.
      *
      * <p>Under {@link ControlScheme#STRAFING} the lean is scaled by the side speed rather than by the
@@ -195,6 +306,64 @@ final class VehicleFixtures {
         return new TerrainResponse(bank, slope, accel, stepHeight, stepTicks, 1F);
     }
 
+    /**
+     * {@link #snapping} again, with a launch and a run-up rate of its own.
+     *
+     * <p>The grade blend is a separate argument rather than inheriting the snapping angle blend, because
+     * the two are deliberately independent terms and a fixture that shared them could not tell a layer
+     * reading the right one from a layer reading the other. Pass {@code 1F} for a run-up that snaps,
+     * which is what a test about the launch expression rather than about the run-up wants.
+     *
+     * @param bank       the roll at a full-rate turn
+     * @param slope      the pitch on the steepest grade
+     * @param stepHeight the tallest step, in blocks
+     * @param stepTicks  how many ticks a climb is spread over
+     * @param efficiency the share of its own speed the vehicle redirects upward off a ramp
+     * @param gradeBlend the share of the grade difference closed each tick
+     */
+    static @NotNull TerrainResponse launching(
+            float bank,
+            float slope,
+            float stepHeight,
+            int stepTicks,
+            float efficiency,
+            float gradeBlend
+    ) {
+        return new TerrainResponse(bank, slope, 0F, stepHeight, stepTicks, 1F, 0F, 1F, 0F, 0,
+                efficiency, gradeBlend);
+    }
+
+    /**
+     * {@link #terrainProfile} again, against the bounds that permit a launch.
+     *
+     * <p>Every driving figure is the same, so a launch assertion is never also an assertion about how
+     * fast the vehicle is: a top speed of one block a tick makes {@code E · speed · sinθ} exactly
+     * {@code sinθ}.
+     *
+     * @param kind    the medium, which gates the launch through {@code followsSlope()}
+     * @param terrain the ceilings, which must be inside {@link #LAUNCH_TERRAIN_BOUNDS}
+     */
+    static @NotNull VehicleProfile launchProfile(
+            @NotNull VehicleKind kind,
+            @NotNull TerrainResponse terrain
+    ) {
+        return VehicleProfile.builder(LAUNCH_VEHICLE_BOUNDS)
+                .forwardSpeed(1F)
+                .reverseSpeed(0.5F)
+                .acceleration(0.25F)
+                .braking(0.5F)
+                .friction(0.5F)
+                .turnRate(10F)
+                .kind(kind)
+                .terrain(terrain)
+                .build();
+    }
+
+    /** {@link #settings()} against the bounds that permit a launch, with a one-tick control period. */
+    static @NotNull VehicleSettings launchSettings() {
+        return new VehicleSettings(LAUNCH_VEHICLE_BOUNDS, 1L, 6F, 2F, 0.05F, seatSettings());
+    }
+
     /** The same vehicle under the other control scheme. */
     static @NotNull VehicleProfile strafingProfile() {
         return VehicleProfile.builder(VEHICLE_BOUNDS)
@@ -214,6 +383,18 @@ final class VehicleFixtures {
      */
     static @NotNull VehicleSettings settings() {
         return new VehicleSettings(VEHICLE_BOUNDS, 3L, 6F, 2F, 0.05F, seatSettings());
+    }
+
+    /**
+     * {@link #settings()} against the bounds that admit a furnace, with a one-tick control period.
+     *
+     * <p>The bounds matter only to a profile validated through the binder, but carrying the wide ones
+     * here keeps a motored fixture's settings and its profile describing the same server. The period is
+     * one rather than three because a test that steps by hand and asserts on the heat should not also be
+     * asserting about a period.
+     */
+    static @NotNull VehicleSettings hotSettings() {
+        return new VehicleSettings(HOT_VEHICLE_BOUNDS, 1L, 6F, 2F, 0.05F, seatSettings());
     }
 
     /** The same settings with a different control period, for the reload path. */
@@ -260,6 +441,23 @@ final class VehicleFixtures {
     }
 
     /**
+     * {@link #settingsWithTerrainDefaults()} again, against bounds that admit a furnace.
+     *
+     * <p>Needed because the binder validates a consumer's profile against the bounds its <em>settings</em>
+     * carry, and {@link #VEHICLE_BOUNDS} is the compatibility form whose motor ceilings admit only the
+     * identity. A test about what the terrain inheritance preserves must not be refused before the
+     * inheritance happens.
+     */
+    static @NotNull VehicleSettings hotSettingsWithTerrainDefaults() {
+        return new VehicleSettings(HOT_VEHICLE_BOUNDS, 3L, 6F, 2F, 0.05F, seatSettings(),
+                new VehicleSettings.TerrainDefaults(
+                        snapping(8F, 20F, 0F, 1F, 3),
+                        TerrainResponse.banking(12F, 1F),
+                        TerrainResponse.banking(6F, 1F),
+                        snapping(10F, 0F, 14F, 0F, 1)));
+    }
+
+    /**
      * The usual settings with a rule about how often the ground may be read.
      *
      * <p>A one-tick control period rather than the three the rest of this class uses, because a sampling
@@ -272,6 +470,21 @@ final class VehicleFixtures {
     static @NotNull VehicleSettings settingsWithSampling(@NotNull TerrainSampling sampling) {
         return new VehicleSettings(VEHICLE_BOUNDS, 1L, 6F, 2F, 0.05F, seatSettings(),
                 VehicleSettings.TerrainDefaults.INERT, sampling);
+    }
+
+    /**
+     * The usual settings with a rule about what a rider HUD may cost.
+     *
+     * <p>A one-tick control period rather than the three the rest of this class uses, because a cadence
+     * assertion is about how many of a vehicle's <em>steps</em> send and a period of three would make
+     * every figure a question about the period as well. The period only decides how often the platform
+     * dispatches the body, and these tests dispatch it by hand.
+     *
+     * @param hud what the operator permits
+     */
+    static @NotNull VehicleSettings settingsWithHud(@NotNull HudSettings hud) {
+        return new VehicleSettings(VEHICLE_BOUNDS, 1L, 6F, 2F, 0.05F, seatSettings(),
+                VehicleSettings.TerrainDefaults.INERT, TerrainSampling.EVERY_STEP, hud);
     }
 
     /** Settings carrying {@code seats}, for a test about one seat figure. */
@@ -297,6 +510,71 @@ final class VehicleFixtures {
                 "fix the locator",
                 "bottom",
                 2);
+    }
+
+    /**
+     * A {@link Plugin} with a name and an identity, and nothing else.
+     *
+     * <p>Names are how the HUD registry keys an owner — it deliberately holds no {@link Plugin}
+     * reference, because one would pin that plugin's classloader for as long as the entry lived — so a
+     * stub needs to answer exactly that and to have a distinct identity.
+     *
+     * @param name the plugin's name
+     * @return the plugin
+     */
+    static @NotNull Plugin plugin(@NotNull String name) {
+        return (Plugin) Proxy.newProxyInstance(
+                VehicleFixtures.class.getClassLoader(),
+                new Class<?>[]{Plugin.class},
+                (proxy, method, arguments) -> switch (method.getName()) {
+                    case "getName" -> name;
+                    case "equals" -> proxy == arguments[0];
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "toString" -> "StubPlugin[" + name + ']';
+                    default -> null;
+                });
+    }
+
+    /** The driver's seat of {@link #rig()}, with its index. */
+    static @NotNull VehicleSeat driverSeat() {
+        return new VehicleSeat(0, RigSeat.of("saddle", "saddle", true));
+    }
+
+    /** A passenger's seat, for a view that is not the driver's. */
+    static @NotNull VehicleSeat passengerSeat() {
+        return new VehicleSeat(1, RigSeat.of("pillion", "pillion", false));
+    }
+
+    /**
+     * One rider's view, for a test about what an element or a dispatch does with one.
+     *
+     * @param driver whether to put them in the driver's seat
+     * @param state  how the vehicle is moving
+     * @return the view
+     */
+    static @NotNull VehicleRiderView view(boolean driver, @NotNull VehicleState state) {
+        return new VehicleRiderView(stubVehicle(), StubPlayer.named(driver ? "Driver" : "Passenger"),
+                driver ? driverSeat() : passengerSeat(), driver, state, VehicleSteering.NEUTRAL,
+                0.25F, 1F);
+    }
+
+    /**
+     * A {@link Vehicle} that exists only to be a non-null reference in a view.
+     *
+     * <p>A proxy whose handler throws for anything else, for the reason the api suite's own stub does:
+     * the point of a {@link VehicleRiderView} is that an element's facts are already in it.
+     */
+    static @NotNull Vehicle stubVehicle() {
+        return (Vehicle) Proxy.newProxyInstance(
+                VehicleFixtures.class.getClassLoader(),
+                new Class<?>[]{Vehicle.class},
+                (proxy, method, arguments) -> switch (method.getName()) {
+                    case "equals" -> proxy == arguments[0];
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "toString" -> "StubVehicle";
+                    default -> throw new AssertionError("A HUD element or dispatch read "
+                            + method.getName() + " off the vehicle; everything it needs is on the view");
+                });
     }
 
     /**

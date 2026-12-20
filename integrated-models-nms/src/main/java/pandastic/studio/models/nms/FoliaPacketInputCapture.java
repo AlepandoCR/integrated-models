@@ -198,6 +198,34 @@ final class FoliaPacketInputCapture implements InputCaptureBridge {
         // would be rejected. Forgetting the entry is the whole of what is left to do.
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Drains the map under its monitor and then schedules each removal, which is the same two steps
+     * {@link #detach(Player)} takes per player — and it takes them without resolving a {@link Player} at
+     * all, because the channel is what the handler is on and the map is already keyed by it. That is
+     * what makes this callable from a plugin's disable, which is where it is called from and where there
+     * is no player whose thread we could be on.
+     */
+    @Override
+    public void detachAll() {
+        final Map<Channel, ChannelInboundHandlerAdapter> drained;
+        synchronized (this.installed) {
+            if (this.installed.isEmpty()) {
+                return;
+            }
+            drained = new IdentityHashMap<>(this.installed);
+            this.installed.clear();
+        }
+        for (final Map.Entry<Channel, ChannelInboundHandlerAdapter> entry : drained.entrySet()) {
+            final Channel channel = entry.getKey();
+            final ChannelInboundHandlerAdapter handler = entry.getValue();
+            if (channel.isOpen()) {
+                channel.eventLoop().execute(() -> remove(channel, handler));
+            }
+        }
+    }
+
     private static void install(
             @NotNull Channel channel,
             @NotNull ChannelInboundHandlerAdapter handler

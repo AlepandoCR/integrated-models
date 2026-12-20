@@ -299,7 +299,13 @@ class ConfigServiceTest {
         ConfigFixture.write(this.directory, ConfigFile.PHYSICS, "windToRadians: 70.0");
         ConfigFixture.write(this.directory, ConfigFile.GAIT, "armSwingRadians: 0.6");
         ConfigFixture.write(this.directory, ConfigFile.RENDER, "emissionHz: 10");
-        ConfigFixture.write(this.directory, ConfigFile.SIMULATION, "maxStepBlocks: 1.25");
+        // Above the declared 1.5 rather than below it, which this fixture used to be: it said 1.25,
+        // which is exactly the old cross-file product maxSpeedBlocksPerTick x maxBoostMultiplier, so it
+        // passed that check on the boundary. Adding heat.maxSpeedMultiplier to the product moved the
+        // figure to 1.4375 and the reload this test needs to succeed started being refused — by a check
+        // that was working correctly. The value only has to differ from the default so that a mixed
+        // snapshot is detectable, and the boundary was never the thing under test here.
+        ConfigFixture.write(this.directory, ConfigFile.SIMULATION, "maxStepBlocks: 1.75");
         ConfigFixture.write(this.directory, ConfigFile.DIAGNOSTICS, "logRigDiagnostics: false");
         ConfigFixture.write(this.directory, ConfigFile.VIEW, "spawnBudgetPerViewer: 9");
         ConfigFixture.write(this.directory, ConfigFile.BINDING, "samplePeriodTicks: 2");

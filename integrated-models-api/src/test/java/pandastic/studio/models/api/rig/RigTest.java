@@ -1,13 +1,17 @@
 package pandastic.studio.models.api.rig;
 
 import org.junit.jupiter.api.Test;
+import pandastic.studio.models.api.locomotion.AuthoredGait;
+import pandastic.studio.models.api.locomotion.GaitRole;
 
 import java.util.OptionalInt;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -191,5 +195,69 @@ class RigTest {
         assertAll(
                 () -> assertFalse(rig.bone(0).hasPhysics()),
                 () -> assertEquals(0, rig.physicsBoneCount()));
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // The gait a rig carries
+    // ------------------------------------------------------------------------------------------
+
+    @Test
+    void aRigThatSaysNothingAboutWalkingCarriesTheUnstatedGait() {
+        // Load-bearing: every rig written before the gait section existed must keep being handed to the
+        // name convention, and AuthoredGait.UNSTATED is what says so.
+        assertSame(AuthoredGait.UNSTATED, builder("r", "m").root("body").build().gait());
+    }
+
+    @Test
+    void carriesAStatedGait() {
+        final AuthoredGait authored = AuthoredGait.builder()
+                .bone(GaitRole.TORSO, "body")
+                .bone(GaitRole.HEAD, "head")
+                .quadruped(false)
+                .build();
+
+        final Rig rig = builder("doll", "m")
+                .gait(authored)
+                .root("body")
+                .bone("head", "body", null)
+                .build();
+
+        assertAll(
+                () -> assertSame(authored, rig.gait()),
+                () -> assertEquals("body", rig.gait().boneOf(GaitRole.TORSO)));
+    }
+
+    @Test
+    void acceptsTheGaitBeforeTheBonesItNames() {
+        // The order the loader needs: a rig file's top-level keys are read before its `bones` section.
+        assertDoesNotThrow(() -> builder("r", "m")
+                .gait(AuthoredGait.builder().bone(GaitRole.TORSO, "body").build())
+                .root("body")
+                .build());
+    }
+
+    @Test
+    void refusesAGaitRoleNamingABoneTheRigDoesNotDeclare() {
+        // Invisible otherwise: the binding layer resolves role names against the rig, so an undeclared
+        // bone is a limb that silently never moves while the rest of the gait works.
+        final Rig.Builder builder = builder("r", "m")
+                .gait(AuthoredGait.builder().bone(GaitRole.LEFT_THIGH, "left_leg").build())
+                .root("body");
+
+        final IllegalArgumentException thrown =
+                assertThrows(IllegalArgumentException.class, builder::build);
+        assertAll(
+                () -> assertTrue(thrown.getMessage().contains("LEFT_THIGH"), thrown::getMessage),
+                () -> assertTrue(thrown.getMessage().contains("left_leg"), thrown::getMessage));
+    }
+
+    @Test
+    void matchesAGaitRoleAgainstABoneTheSameWayEverythingElseIsMatched() {
+        // The role names a tagged bone; the rig stores the bare one. These are the same bone, and a
+        // check that could not see that would refuse rigs whose rigger added a tag in Blockbench.
+        assertDoesNotThrow(() -> builder("r", "m")
+                .gait(AuthoredGait.builder().bone(GaitRole.HEAD, "H_Head").build())
+                .root("head")
+                .build());
     }
 }

@@ -189,6 +189,16 @@ public final class AngularPhysicsSolver implements PhysicsSolver {
             final int chainParent = state.chainParentOf(entry);
             final int[] ancestors = state.ancestorsOf(entry);
 
+            if (state.isEntrySuspended(entry)) {
+                // Something outside the physics is holding this bone, and a hand on the wheel beats the
+                // spring: no integration, no contribution to the pose, and no contribution to maxChange,
+                // so a held bone does not keep the model awake on the physics layer's account. The
+                // baseline still has to advance — see below for why that is the whole difference between
+                // a clean release and a kick.
+                syncDriverBaseline(state, pose, slot, chainParent, ancestors);
+                continue;
+            }
+
             computeWind(state.windScratch, profile, driver);
 
             final boolean springLike = profile.isSpringLike();
@@ -249,6 +259,42 @@ public final class AngularPhysicsSolver implements PhysicsSolver {
             }
         }
         return maxChange;
+    }
+
+    /**
+     * Advances a suspended entry's inherited-rotation baseline without integrating it.
+     *
+     * <h2>Why a suspended bone still has to do this</h2>
+     * {@link AngularPhysicsState#parentPrevious} is the ancestors' total rotation as of the last substep,
+     * and the live term the integrator forms from it is a <em>difference</em> — the angle the bone was
+     * carried by since. Frozen for the length of a hold, it would describe the ancestors as they were
+     * when the hold began, so the first substep after the release would apply every degree they turned
+     * during it at once: a bone that kicks the instant a consumer lets go, by an amount proportional to
+     * how long they held it and how far the model turned. Keeping the baseline current makes the release
+     * see one substep of motion, exactly like any other substep.
+     *
+     * <p>Reads the same expression the integrator does, including the nearest simulated ancestor's live
+     * angle, so the two cannot drift apart: a chain with a held bone in the middle of it is driven by the
+     * held angle through the pose and by the spring angles through this term, with neither counted twice.
+     */
+    private static void syncDriverBaseline(
+            @NotNull AngularPhysicsState state,
+            @NotNull Pose pose,
+            int slot,
+            int chainParent,
+            int[] ancestors
+    ) {
+        for (int axis = 0; axis < RotationAxis.COUNT; axis++) {
+            final RotationAxis rotationAxis = RotationAxis.at(axis);
+            float driverNow = 0F;
+            for (final int ancestor : ancestors) {
+                driverNow += pose.get(ancestor, rotationAxis);
+            }
+            if (chainParent >= 0) {
+                driverNow += state.angle[chainParent * RotationAxis.COUNT + axis];
+            }
+            state.parentPrevious[slot + axis] = driverNow;
+        }
     }
 
     /**

@@ -159,15 +159,33 @@ public final class PlatformInputCaptureSource implements InputCaptureSource, Lis
     /**
      * Reads the retained input for a player who has just become observable.
      *
-     * <p>The one place the retained accessor is used rather than the change notification, and it is
-     * necessary: the notification only fires on a <em>change</em>, so a player who joins already
-     * holding forward would not be observed until they let go. Must run on that player's own region
-     * thread, which is where a join handler already is.
+     * <p>The same operation as {@link #resync(Player)} and delegates to it: for this source there is
+     * nothing to install, and what a player becoming observable needs is exactly a first read of the
+     * value the server is already holding for them.
      *
      * @param player the player to sync
      */
     @Override
     public void attach(@NotNull Player player) {
+        resync(player);
+    }
+
+    /**
+     * Publishes the input the server has retained for {@code player}.
+     *
+     * <p>The one place the retained accessor is used rather than the change notification, and it is
+     * necessary: the notification only fires on a <em>change</em>, so a player who joins — or respawns,
+     * or arrives in another world — already holding forward would not be observed until they let go.
+     * The retained value is the server's own authoritative belief about what the client is asking for,
+     * which is what makes it the right thing to resynchronise against rather than against nothing.
+     *
+     * <p>Must run on that player's own region thread, which is where every caller already is: a join,
+     * death, respawn or world-change handler, or a task on the player's entity scheduler.
+     *
+     * @param player the player to sync
+     */
+    @Override
+    public void resync(@NotNull Player player) {
         final InputSink target = this.sink;
         if (target == null) {
             return;

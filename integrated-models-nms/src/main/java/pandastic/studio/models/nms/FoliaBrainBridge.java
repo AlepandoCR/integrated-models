@@ -21,6 +21,7 @@ import pandastic.studio.models.api.ai.AiActivityPlan;
 import pandastic.studio.models.api.ai.AiContext;
 import pandastic.studio.models.api.ai.AiMemory;
 import pandastic.studio.models.api.ai.AiPlan;
+import pandastic.studio.models.internal.nms.BrainActivation;
 import pandastic.studio.models.internal.nms.BrainBridge;
 import pandastic.studio.models.internal.nms.BrainInstallRequest;
 import pandastic.studio.models.internal.nms.BrainInstallation;
@@ -53,8 +54,9 @@ import java.util.Set;
  *   <li><strong>Pack it</strong>, carrying the creature's memories forward.</li>
  *   <li><strong>Build the new brain</strong> from a provider of our own, seeded with the plan's memory
  *       slots and the plan's activities, and with <strong>no sensors</strong>.</li>
- *   <li><strong>Configure it</strong> — core activities, default activity, activate the default — while
- *       it is still ours alone.</li>
+ *   <li><strong>Configure it</strong> — core activities, default activity, and then the active set
+ *       written out by hand rather than asked for; see {@link #activate} for why the server's own
+ *       {@code useDefaultActivity()} cannot do it here — while it is still ours alone.</li>
  *   <li><strong>Install it</strong>, and only then clear the goal selectors. Clearing is last because it
  *       is the one step that cannot be undone if a later one fails.</li>
  * </ol>
@@ -174,12 +176,11 @@ public final class FoliaBrainBridge implements BrainBridge {
                 owner -> activities(plan, slots, request, owner));
         final Brain<LivingEntity> fresh = provider.makeBrain(entity, packed);
 
-        // Step 6, while the brain is still unreachable from the creature. useDefaultActivity() needs the
-        // default to have been set, and both need the activities to exist — which they do, because the
-        // provider built them.
+        // Step 6, while the brain is still unreachable from the creature. Both setters need the
+        // activities to exist — which they do, because the provider built them.
         fresh.setCoreActivities(coreActivities(plan));
         fresh.setDefaultActivity(VanillaActivities.of(plan.getDefaultActivity()));
-        fresh.useDefaultActivity();
+        activate(fresh, plan);
 
         // Step 7. The brain first, then the goals: clearing the selectors is the only irreversible part
         // of an install, so nothing that can still fail happens after it.
@@ -298,6 +299,97 @@ public final class FoliaBrainBridge implements BrainBridge {
             core.add(VanillaActivities.of(activity));
         }
         return core;
+    }
+
+    /**
+     * Makes the plan's core activities and its default activity active, and refuses to return unless
+     * they are.
+     *
+     * <h2>Why {@code useDefaultActivity()} is not called, and why calling it was the whole bug</h2>
+     * This used to be {@code fresh.useDefaultActivity()}, one line, and on 26.3 it does nothing at all
+     * for the arrangement {@link AiPlan.Builder#defaultActivity} tells every plan to use. The
+     * {@code Brain} constructor <em>ends</em> with {@code setCoreActivities(ImmutableSet.of(CORE))}
+     * followed by {@code useDefaultActivity()}, and {@code defaultActivity} is {@code IDLE} from its
+     * field initialiser — so a brain arrives from {@code Provider#makeBrain} with
+     * {@code activeActivities == {CORE, IDLE}} already set. {@code setActiveActivity}, the only writer
+     * of that set, has its entire body inside {@code if (!isActive(activity))}. Calling
+     * {@code useDefaultActivity()} for a plan whose default is {@code IDLE} therefore short-circuits,
+     * and {@code setCoreActivities} above it is a bare field write that nothing reads again.
+     *
+     * <p>The consequence was total and silent: every activity the plan declared core stayed out of
+     * {@code activeActivities} for the life of the installation, and
+     * {@code Brain#startEachNonRunningBehavior} offers a behaviour exactly when
+     * {@code activeActivities.contains(itsActivity)}. A charge behaviour in a core {@code FIGHT} slot
+     * was never once asked {@code canStart}, with the memory it keys on present and readable. Nothing
+     * was logged, because nothing failed. See {@link BrainActivation} for why it survived so long and
+     * for the two arrangements it cannot reach.
+     *
+     * <h2>Why the set is written rather than asked for</h2>
+     * There is no public call that reaches {@code setActiveActivity} unconditionally. Every entry point
+     * — {@code useDefaultActivity}, {@code setActiveActivityIfPossible},
+     * {@code setActiveActivityToFirstValid} — goes through the same guard, and the second and third also
+     * require the activity's own memory conditions to hold, which for a slot like {@code FIGHT} is
+     * exactly what is not true at install. {@code getActiveActivities()} returns the brain's own mutable
+     * {@code HashSet} by reference, so the set can be put into the state
+     * {@code setActiveActivity(default)} would have produced on a brain with nothing active yet.
+     *
+     * <p><strong>The deprecation is accepted rather than worked around, and the alternative is worse.</strong>
+     * {@code getActiveActivities()} is one of three members the server deprecates on {@code Brain} — the
+     * other two being {@code getRunningBehaviors()} and the three-argument {@code provider(...)} this
+     * class already suppresses — and none of the three has a replacement: they are the accessors the
+     * debug renderer wants and nobody else is expected to. The only way to reach the same set without it
+     * is a {@code VarHandle} on the private {@code activeActivities} field, which is strictly more
+     * fragile (a renamed field fails at class load with no compiler ever having seen it) and buys
+     * nothing. Taking the deprecated method means the day the server removes it <em>this module stops
+     * compiling</em>, which is the failure this module exists to concentrate.
+     *
+     * <p>The one thing deliberately <em>not</em> reproduced is
+     * {@code eraseMemoriesForOtherActivitesThan}, and leaving it out is a decision rather than an
+     * omission. It would run over {@code {CORE, IDLE}} — a pair that is active only because the
+     * constructor said so, not because this creature was ever doing either — and erase the
+     * erase-on-stop memories of every other activity. On a <em>reinstall</em> that would discard exactly
+     * the memories {@link MemoryTypes} caches its slot keys to preserve, so a creature mid-charge would
+     * forget what it was charging because its plan was rebuilt.
+     *
+     * <h2>What proves it worked, checked here rather than trusted</h2>
+     * {@code isActive} for every activity asked for. A future server that returns a copy from
+     * {@code getActiveActivities()}, or an unmodifiable view, then refuses the install with a sentence
+     * naming the plan and the activity — which is the loudest this can be made, and infinitely better
+     * than the alternative, which is this defect reinstating itself with no symptom but a creature that
+     * does nothing.
+     *
+     * @param brain the brain being installed, still unreachable from the creature
+     * @param plan  the plan it was built for
+     * @throws IllegalStateException if the brain's active set could not be put into the state the plan
+     *                               requires
+     */
+    @SuppressWarnings("deprecation")
+    private static void activate(@NotNull Brain<LivingEntity> brain, @NotNull AiPlan plan) {
+        final Set<Activity> wanted = new LinkedHashSet<>();
+        for (final AiActivity activity : BrainActivation.activitiesToActivate(plan)) {
+            wanted.add(VanillaActivities.of(activity));
+        }
+
+        final Set<Activity> active = brain.getActiveActivities();
+        try {
+            active.clear();
+            active.addAll(wanted);
+        } catch (final UnsupportedOperationException unwritable) {
+            throw new IllegalStateException("Plan '" + plan.getName() + "' cannot be activated: this"
+                    + " server's Brain#getActiveActivities() no longer answers the writable set it"
+                    + " holds, and there is no public call that activates an activity which is already"
+                    + " active. Every core activity in the plan would be registered and never offered",
+                    unwritable);
+        }
+
+        for (final Activity activity : wanted) {
+            if (!brain.isActive(activity)) {
+                throw new IllegalStateException("Plan '" + plan.getName() + "' asked for the "
+                        + activity.getName() + " activity to be active and the brain does not report it"
+                        + " as active. Its behaviours would be registered and never offered a start"
+                        + " test, which is a creature that does nothing with nothing logged");
+            }
+        }
     }
 
     /**

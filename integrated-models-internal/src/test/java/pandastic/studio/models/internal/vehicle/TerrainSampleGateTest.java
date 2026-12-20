@@ -31,6 +31,9 @@ class TerrainSampleGateTest {
      * <p>None of them is a shipped default, so an assertion that agrees with one of these figures is an
      * assertion that the gate read its settings rather than that it happened to agree.
      */
+    /** Tight enough that a figure derived from the run arithmetic is an exact equality. */
+    private static final float EPSILON = 1.0E-5F;
+
     private static final TerrainSampling SAMPLING = new TerrainSampling(0.25F, 5F, 4, 10, false);
 
     /**
@@ -209,6 +212,78 @@ class TerrainSampleGateTest {
         // step past it: the configuration would describe a saving the server does not make.
         assertThrows(IllegalArgumentException.class,
                 () -> new TerrainSampling(0.25F, 5F, 8, 4, false));
+    }
+
+    @Test
+    void aProbeThatLooksAtNoColumnAheadIsRefused() {
+        // Zero columns is not a cheaper probe. The column ahead is the whole of what a grade and a step
+        // up are read from, so a vehicle with none would still pay for the column under it and learn
+        // nothing at all from the reading.
+        assertThrows(IllegalArgumentException.class,
+                () -> new TerrainSampling(0.25F, 5F, 4, 10, 0, false));
+    }
+
+    // ------------------------------------------------------------------ how far ahead to look
+
+    @Test
+    void theRunCoversTheDistanceCoveredWhileRisingPlusTheGapBetweenTwoReadings() {
+        // The arithmetic a constant one-block run got wrong by a factor of three, and the reason a sled
+        // drove into the face of the step it was climbing. Two delays stand between the ground changing
+        // and the vehicle being above it, both measured in ticks of travel: the interval between two
+        // readings, because a step can come that much closer between the reading that could not see it
+        // and the one that can, and the climb's own duration, during all of which the vehicle is still
+        // moving forward. One column on top of that is the grid unit a grade needs.
+        final TerrainSampling sampling = new TerrainSampling(0.25F, 15F, 2, 40, 8, true);
+
+        // The shipped sled: 0.42 blocks a tick, a climb spread over four.
+        final float sled = sampling.probeRunBlocks(0.42F, 4);
+
+        assertAll(
+                () -> assertEquals(1F + 0.42F * 6F, sled, EPSILON),
+                () -> assertTrue(sled >= 1F + 0.42F * 4F,
+                        "it has at least to cover the climb's own travel"),
+                () -> assertEquals(1F + 0.42F * 6F, sampling.probeRunBlocks(-0.42F, 4), EPSILON,
+                        "reversing covers the same ground, so the sign is not part of it")
+        );
+    }
+
+    @Test
+    void aParkedVehicleStillLooksAtExactlyOneColumn() {
+        // The whole saving the deadband makes would be spent here otherwise. A vehicle that is not moving
+        // has no arrival to get ahead of, so it reads the grid unit and nothing more — which is also what
+        // every vehicle read before the run could grow.
+        final TerrainSampling sampling = new TerrainSampling(0.25F, 15F, 2, 40, 8, true);
+
+        assertAll(
+                () -> assertEquals(TerrainSample.PROBE_RUN_BLOCKS,
+                        sampling.probeRunBlocks(0F, 4), EPSILON),
+                () -> assertEquals(TerrainSample.PROBE_RUN_BLOCKS,
+                        sampling.probeRunBlocks(0.42F, 0), EPSILON,
+                        "and so does one that cannot climb, whatever its speed: a grade read a reading"
+                                + " late is a lean that arrives late, which the blend absorbs")
+        );
+    }
+
+    @Test
+    void theColumnCeilingIsWhatTheOperatorIsPayingAndItClamps() {
+        // The cost bound, and it is a clamp rather than a refusal: a probe shorter than the arithmetic
+        // wants does not reintroduce the collision, because the solver shortens the climb to the ticks
+        // the clearance actually leaves. What it costs is a quicker rise, which is the trade the operator
+        // chose by setting the key.
+        final TerrainSampling tight = new TerrainSampling(0.25F, 15F, 2, 40, 2, true);
+        final TerrainSampling generous = new TerrainSampling(0.25F, 15F, 2, 40, 8, true);
+
+        assertAll(
+                () -> assertEquals(2F, tight.probeRunBlocks(1.25F, 4), EPSILON),
+                // The arithmetic wants 8.5 blocks for a vehicle doing 1.25 a tick, which is past even
+                // the widest ceiling this file permits — so the clamp is doing the work here too.
+                () -> assertEquals(8F, generous.probeRunBlocks(1.25F, 4), EPSILON),
+                () -> assertEquals(1F + 0.63F * 6F, generous.probeRunBlocks(0.63F, 4), EPSILON,
+                        "a boosted sled is inside it, which is what the default is sized for"),
+                () -> assertEquals(TerrainSample.PROBE_RUN_BLOCKS,
+                        TerrainSampling.EVERY_STEP.probeRunBlocks(1.25F, 4), EPSILON,
+                        "and the identity value looks at the nearest column, as every probe used to")
+        );
     }
 
     @Test

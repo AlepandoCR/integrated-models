@@ -11,6 +11,7 @@ import org.bukkit.entity.Pig;
 import org.bukkit.entity.Strider;
 import org.junit.jupiter.api.Test;
 import pandastic.studio.models.api.vehicle.ControlScheme;
+import pandastic.studio.models.api.vehicle.MotorResponse;
 import pandastic.studio.models.api.vehicle.Vehicle;
 import pandastic.studio.models.api.vehicle.VehicleProfile;
 import pandastic.studio.models.internal.model.ModelManagerImpl;
@@ -21,6 +22,8 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -207,6 +210,95 @@ class VehicleBinderImplTest {
                 () -> assertFalse(this.host.isTaskAlive(),
                         "a control loop nobody cancelled outlives the plugin's own classloader")
         );
+    }
+
+    // ------------------------------------------------------ inheriting the operator's terrain
+
+    @Test
+    void inheritingATerrainDefaultKeepsEveryOtherTermOfTheConsumersProfile() {
+        // The pre-existing defect this change fixes, and it is a whole class of bug rather than one
+        // field. The rebuild used to go through the eleven-argument compatibility constructor, which
+        // supplies identities for everything it does not take — so a consumer whose profile declared no
+        // terrain response of its own and WAS drifting had its drift silently erased the moment the
+        // server's per-kind default was inherited: the multiplier went back to the neutral one and the
+        // gate to zero, which with an inherited response whose drift lean is zero makes
+        // VehicleProfile.drifts() answer false. The jump key then stopped being read for the life of the
+        // vehicle, with nothing logged.
+        //
+        // Every term a later compatibility constructor would have replaced is asserted, which is the
+        // only form of this test that does not have to be rewritten the next time the record grows.
+        final VehicleBinderImpl binder = new VehicleBinderImpl(root -> this.host,
+                (rig, root) -> this.visual,
+                VehicleSettingsSource.fixed(VehicleFixtures.hotSettingsWithTerrainDefaults()),
+                this.clock, SimulationLogger.DISCARDING, SeatChartSink.NONE, this.registry);
+
+        // A consumer's profile: drifting, speed-sensitive, with a furnace — and saying nothing at all
+        // about terrain, which is what makes it inherit.
+        final VehicleProfile declared = VehicleProfile.builder(VehicleFixtures.HOT_VEHICLE_BOUNDS)
+                .forwardSpeed(1F)
+                .reverseSpeed(0.5F)
+                .acceleration(0.25F)
+                .braking(0.5F)
+                .friction(0.5F)
+                .turnRate(10F)
+                .driftTurn(2F)
+                .driftMinSpeed(0.1F)
+                .turnAuthority(0.25F)
+                .motor(MotorResponse.builder()
+                        .throttleHeat(0.004F)
+                        .speedMultiplier(1.5F)
+                        .torqueMultiplier(2F)
+                        .build())
+                .build();
+
+        final VehicleImpl vehicle =
+                binder.create(VehicleFixtures.rig(), declared, StubEntity.plain());
+        final VehicleProfile inherited = vehicle.getProfile();
+
+        assertAll(
+                // It did inherit, so the rebuild genuinely happened rather than the method returning
+                // early — without this the rest of the assertions would be vacuous.
+                () -> assertNotSame(declared.terrain(), inherited.terrain()),
+                () -> assertEquals(8F, inherited.terrain().bankDegrees(),
+                        "the server's ground default"),
+                // The two drift terms, which the legacy form reset.
+                () -> assertEquals(2F, inherited.driftTurnMultiplier()),
+                () -> assertEquals(0.1F, inherited.driftMinSpeedBlocksPerTick()),
+                () -> assertTrue(inherited.drifts(),
+                        "which is the published consequence: the jump key stays the drift control"),
+                // And the two this change added, which it would also have reset.
+                () -> assertEquals(0.25F, inherited.turnAuthorityAtTopSpeed()),
+                () -> assertSame(declared.motor(), inherited.motor()),
+                // Plus everything the legacy form did carry, so the rebuild is a copy and not a rewrite.
+                () -> assertEquals(1F, inherited.maxForwardSpeedBlocksPerTick()),
+                () -> assertEquals(0.5F, inherited.maxReverseSpeedBlocksPerTick()),
+                () -> assertEquals(0.25F, inherited.accelerationBlocksPerTickSquared()),
+                () -> assertEquals(0.5F, inherited.brakingBlocksPerTickSquared()),
+                () -> assertEquals(0.5F, inherited.frictionPerTick()),
+                () -> assertEquals(10F, inherited.turnRateDegreesPerTick()),
+                () -> assertSame(declared.controlScheme(), inherited.controlScheme()),
+                () -> assertSame(declared.kind(), inherited.kind())
+        );
+    }
+
+    @Test
+    void aProfileThatDeclaresItsOwnTerrainIsHandedBackUntouched() {
+        // The early return, and the half of the contract the rebuild must not reach: a plugin that went
+        // to the trouble of describing a response has said something, and inheriting over it would make
+        // the operator's file override a statement about one vehicle rather than fill a gap in it.
+        final VehicleBinderImpl binder = new VehicleBinderImpl(root -> this.host,
+                (rig, root) -> this.visual,
+                VehicleSettingsSource.fixed(VehicleFixtures.hotSettingsWithTerrainDefaults()),
+                this.clock, SimulationLogger.DISCARDING, SeatChartSink.NONE, this.registry);
+
+        final VehicleProfile declared = VehicleFixtures.heavySteeringProfile(
+                pandastic.studio.models.api.vehicle.VehicleKind.GROUND,
+                VehicleFixtures.snapping(20F, 0F, 0F, 0F, 1));
+
+        final VehicleImpl vehicle =
+                binder.create(VehicleFixtures.rig(), declared, StubEntity.plain());
+
+        assertEquals(declared, vehicle.getProfile());
     }
 
     @Test

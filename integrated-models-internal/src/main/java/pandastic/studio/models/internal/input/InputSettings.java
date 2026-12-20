@@ -19,7 +19,7 @@ import java.util.Objects;
  * {@code input.yml} — and this one is the assembled, already-validated bundle the input layer reads.
  * The project has the same deliberate shadow for render, simulation, view, binding and command.
  *
- * @param tuning                     the four durations a combination is judged against
+ * @param tuning                     the three durations a combination is judged against
  * @param packetSourceEnabled        whether the server-internals capture source is used when one is
  *                                   available. An operator kill switch rather than a feature flag: the
  *                                   packet source puts a handler in every player's network pipeline,

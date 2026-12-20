@@ -555,4 +555,28 @@ class VehicleTerrainConfigTest {
                 service.snapshot().vehicle().terrainDefaults(),
                 "the terrain defaults have to be identity-stable while the configuration is unchanged");
     }
+
+    @Test
+    void thatIsStillTrueNowThatTheDefaultsAndTheCeilingsCarryALaunch() {
+        // Re-asserted rather than assumed, because the two launch keys enlarged both objects and the
+        // discipline is owed by whatever grows what a consumer may compare. Nothing here had to change to
+        // keep it: the mapper assembles both whole and the snapshot stores them, so a second read is the
+        // same reference and the simulation's identity hazard cannot be reintroduced through this door.
+        final ConfigService service = ConfigService.inDirectory(this.directory.toFile());
+        assertTrue(service.reloadNow().applied());
+        final ConfigSnapshot first = service.snapshot();
+        final ConfigSnapshot second = service.snapshot();
+
+        assertAll(
+                () -> assertSame(first, second, "the snapshot itself is one reference"),
+                () -> assertSame(first.vehicleBounds().terrain(), second.vehicleBounds().terrain(),
+                        "including the terrain ceilings, which now carry maxLaunchEfficiency"),
+                () -> assertSame(first.vehicle().terrainDefaults().forKind(VehicleKind.GROUND),
+                        second.vehicle().terrainDefaults().forKind(VehicleKind.GROUND),
+                        "and the ground response, which now carries groundLaunchEfficiency"),
+                () -> assertEquals(1F, first.vehicleBounds().terrain().maxLaunchEfficiency()),
+                () -> assertEquals(0F, first.vehicle().terrainDefaults()
+                        .forKind(VehicleKind.GROUND).launchEfficiency())
+        );
+    }
 }

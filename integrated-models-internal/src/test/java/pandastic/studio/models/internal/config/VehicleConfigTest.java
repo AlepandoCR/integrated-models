@@ -3,7 +3,9 @@ package pandastic.studio.models.internal.config;
 import org.jetbrains.annotations.NotNull;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import pandastic.studio.models.api.vehicle.TerrainResponse;
 import pandastic.studio.models.api.vehicle.VehicleBounds;
+import pandastic.studio.models.api.vehicle.VehicleKind;
 
 import java.nio.file.Path;
 
@@ -58,6 +60,7 @@ class VehicleConfigTest {
                 () -> assertEquals(0.2F, bounds.maxAccelerationBlocksPerTickSquared()),
                 () -> assertEquals(9F, bounds.maxTurnRateDegreesPerTick()),
                 () -> assertEquals(2.5F, bounds.maxBoostMultiplier()),
+                () -> assertEquals(2.0F, bounds.maxDriftTurnMultiplier()),
                 () -> assertEquals(1, snapshot.vehicle().controlPeriodTicks()),
                 () -> assertEquals(4F, snapshot.vehicle().maxStepTicks()),
                 () -> assertEquals(4F, snapshot.vehicle().maxLocalStepBlocks()),
@@ -149,6 +152,58 @@ class VehicleConfigTest {
                 () -> assertTrue(complainsAbout(result, "maxBoostMultiplier"),
                         () -> result.diagnostics().toString())
         );
+    }
+
+    @Test
+    void aDriftCeilingBelowTheNeutralMultiplierIsRefused() {
+        // The same floor argument, and the same reason it is a floor rather than zero: below one it would
+        // refuse every profile including one that declares no drift at all. One itself is legal and is
+        // the server-wide off switch.
+        final ConfigMapper.Result refused = mapVehicle(new VehicleSettings() {
+            @Override
+            public float maxDriftTurnMultiplier() {
+                return 0.5F;
+            }
+        });
+        final ConfigMapper.Result neutral = mapVehicle(new VehicleSettings() {
+            @Override
+            public float maxDriftTurnMultiplier() {
+                return 1F;
+            }
+        });
+
+        assertAll(
+                () -> assertFalse(refused.isSuccess()),
+                () -> assertTrue(complainsAbout(refused, "maxDriftTurnMultiplier"),
+                        () -> refused.diagnostics().toString()),
+                () -> assertTrue(neutral.isSuccess(), () -> neutral.diagnostics().toString()),
+                () -> assertEquals(1F,
+                        neutral.snapshotOrThrow().vehicleBounds().maxDriftTurnMultiplier())
+        );
+    }
+
+    @Test
+    void noPerKindTerrainDefaultDrifts() {
+        // Deliberate, and the reason there are no sixteen more keys. These are what a vehicle whose
+        // PLUGIN says nothing about terrain inherits, and drifting is a per-vehicle decision: a racing
+        // sled drifts, the cart carrying its fuel does not, and both are GROUND. A server-wide default
+        // would turn the jump key into the drift control for every consumer at once.
+        final ConfigSnapshot snapshot = mapVehicle(new VehicleSettings() {
+        }).snapshotOrThrow();
+
+        for (final VehicleKind kind : VehicleKind.values()) {
+            final TerrainResponse response = snapshot.vehicle().terrainDefaults().forKind(kind);
+            assertAll(
+                    () -> assertEquals(0F, response.driftBankDegrees(),
+                            () -> kind.key() + " must not lean further for a drift by default"),
+                    () -> assertEquals(0, response.driftFlipTicks(), () -> kind.key()),
+                    () -> assertEquals(0F, response.driftEntryOvershoot(), () -> kind.key()),
+                    // The pass-through identity rather than a sentinel: the drift blend equals the
+                    // ordinary one, so no term the drift would select differs from the one in force.
+                    () -> assertEquals(response.angleBlendPerTick(),
+                            response.driftAngleBlendPerTick(), () -> kind.key())
+            );
+        }
     }
 
     @Test
@@ -283,6 +338,7 @@ class VehicleConfigTest {
                 "maxAccelerationBlocksPerTickSquared: 0.125",
                 "maxTurnRateDegreesPerTick: 7.5",
                 "maxBoostMultiplier: 2.0",
+                "maxDriftTurnMultiplier: 1.625",
                 "controlPeriodTicks: 2",
                 "maxStepTicks: 5.0",
                 "maxLocalStepBlocks: 3.5",
@@ -299,6 +355,7 @@ class VehicleConfigTest {
                         snapshot.vehicleBounds().maxAccelerationBlocksPerTickSquared()),
                 () -> assertEquals(7.5F, snapshot.vehicleBounds().maxTurnRateDegreesPerTick()),
                 () -> assertEquals(2F, snapshot.vehicleBounds().maxBoostMultiplier()),
+                () -> assertEquals(1.625F, snapshot.vehicleBounds().maxDriftTurnMultiplier()),
                 () -> assertEquals(2, snapshot.vehicle().controlPeriodTicks()),
                 () -> assertEquals(5F, snapshot.vehicle().maxStepTicks()),
                 () -> assertEquals(3.5F, snapshot.vehicle().maxLocalStepBlocks()),
@@ -335,5 +392,29 @@ class VehicleConfigTest {
         assertTrue(ConfigFixture.read(this.directory, ConfigFile.VEHICLE)
                         .contains("# Furthest a single in-place position write may reach"),
                 "vehicle.yml lost the comment above maxLocalStepBlocks");
+    }
+    @Test
+    void boardingOnRightClickIsOnByDefaultAndReachesTheSnapshot() {
+        final ConfigMapper.Result shipped = mapVehicle(new VehicleSettings() {
+        });
+        assertTrue(shipped.diagnostics().isEmpty(), "the shipped file has to map cleanly");
+        assertTrue(shipped.snapshot().vehicle().boardOnRightClick(),
+                "right-clicking a vehicle boards it by default, because it is what a player tries"
+                        + " first and because a consumer cannot add it themselves: the api withholds"
+                        + " a vehicle's root entity, so nothing outside this plugin can turn a"
+                        + " clicked entity into a vehicle");
+
+        // The off case matters as much as the on one. A switch that maps to true either way would
+        // look correct in every test above and leave an operator unable to turn the behaviour off,
+        // which is the only thing this key is for.
+        final ConfigMapper.Result off = mapVehicle(new VehicleSettings() {
+            @Override
+            public boolean boardOnRightClick() {
+                return false;
+            }
+        });
+        assertTrue(off.diagnostics().isEmpty(), "a switch has no bound to fall outside of");
+        assertFalse(off.snapshot().vehicle().boardOnRightClick(),
+                "the operator's 'no' has to survive the trip into the snapshot");
     }
 }

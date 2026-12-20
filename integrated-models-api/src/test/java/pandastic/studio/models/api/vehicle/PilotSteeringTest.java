@@ -382,6 +382,124 @@ class PilotSteeringTest {
         );
     }
 
+    // ------------------------------------------------- the rate in force, which is four reads
+
+    @Test
+    void theTurnDeadBandTakesTheRateInForceAtTheSpeedTheVehicleIsDoing() {
+        // The read that matters most of the four. The dead band exists because holding a turn key while
+        // the heading error is smaller than one step's turn ends the step with a LARGER error — so a
+        // pilot that believed its nominal rate would oscillate about its bearing for ever on a
+        // speed-sensitive profile, which is measurably worse than before the term existed.
+        //
+        // The fixture keeps a quarter of its ten degrees a tick at a top speed of one, so the rate in
+        // force at top speed is 2.5 and a heading error of four degrees is inside the nominal band and
+        // outside the real one.
+        final VehicleProfile heavy = VehicleFixtures.heavySteering();
+
+        // Four degrees off the bow: atan2 of a target four degrees to starboard, far enough out that the
+        // distance plays no part.
+        final double bearing = Math.toRadians(4.0D);
+        final double targetX = -Math.sin(bearing) * 1000.0D;
+        final double targetZ = Math.cos(bearing) * 1000.0D;
+
+        final RiderIntent parked =
+                PilotSteering.toward(at(0.0D, 0.0D, 0F, 0F, heavy), targetX, targetZ);
+        final RiderIntent flatOut =
+                PilotSteering.toward(at(0.0D, 0.0D, 0F, 1F, heavy), targetX, targetZ);
+
+        assertAll(
+                () -> assertFalse(parked.left() || parked.right(),
+                        "parked it turns ten degrees a step, so four is inside the dead band"),
+                () -> assertTrue(flatOut.right(),
+                        "flat out it turns two and a half, so four is a correction worth asking for")
+        );
+    }
+
+    @Test
+    void theDistanceDeadBandTakesTheAccelerationInForceAtTheHeatTheFurnaceIsAt() {
+        // One step of full throttle covers acceleration x ticks squared, and a hot furnace doubles the
+        // acceleration — so a pilot computing the band from the cold rate would hold the throttle through
+        // a gap a hot vehicle covers in one step and overshoot by the difference, every time.
+        final VehicleProfile furnace = VehicleFixtures.furnaceCar();
+
+        // The cold authority is a quarter of a block; the hot one is a half. A target three eighths of a
+        // block ahead is therefore worth asking for cold and not worth asking for hot.
+        final RiderIntent cold = PilotSteering.toward(
+                context(0.0D, 0.0D, hot(0F), furnace, 1F), 0.0D, 0.375D);
+        final RiderIntent redlined = PilotSteering.toward(
+                context(0.0D, 0.0D, hot(1F), furnace, 1F), 0.0D, 0.375D);
+
+        assertAll(
+                () -> assertTrue(cold.forward(), "a quarter of a block of authority, so it drives"),
+                () -> assertFalse(redlined.forward(),
+                        "half a block of authority, so it has arrived within one step and settles")
+        );
+    }
+
+    @Test
+    void theBoostPredictionTakesTheBoostedSpeedAtTheHeatTheFurnaceIsAt() {
+        // A prediction from the cold figure on a hot vehicle boosts into a gap it cannot stop in, which
+        // on an autonomous vehicle reads as driving straight through the target.
+        final VehicleProfile fast = VehicleProfile.builder(VehicleFixtures.HOT_BOUNDS)
+                .forwardSpeed(1F)
+                .reverseSpeed(0.5F)
+                .acceleration(0.25F)
+                .braking(0.5F)
+                .friction(0.5F)
+                .turnRate(10F)
+                .boost(2F)
+                .motor(MotorResponse.builder().speedMultiplier(1.5F).build())
+                .build();
+
+        // Cold the boosted top speed is 2, so arresting it takes 4 / (2 x 0.5) = 4 blocks. Hot it is 3,
+        // so arresting it takes 9 / 1 = 9 blocks. Six blocks out is therefore room enough cold and not
+        // hot.
+        final RiderIntent cold =
+                PilotSteering.toward(context(0.0D, 0.0D, hot(0F), fast, 1F), 0.0D, 6.0D);
+        final RiderIntent redlined =
+                PilotSteering.toward(context(0.0D, 0.0D, hot(1F), fast, 1F), 0.0D, 6.0D);
+
+        assertAll(
+                () -> assertTrue(cold.sprint(), "four blocks to stop in, six available"),
+                () -> assertFalse(redlined.sprint(),
+                        "nine blocks to stop in, so the boost is declined before it is reached"),
+                () -> assertTrue(redlined.forward(), "and the vehicle still drives, unboosted")
+        );
+    }
+
+    @Test
+    void theBrakingReadIsDeliberatelyNotScaledBecauseAFurnaceIsNotABrake() {
+        // The fourth of the four reads, and the one whose rate in force is the profile's own figure. A
+        // motor multiplies the ACCELERATION only, so a hot vehicle stops in exactly the distance a cold
+        // one does — which is what keeps stopping distance a property an operator can size a track
+        // against. Asserted rather than assumed, so a future change that scaled it is visible here.
+        final VehicleProfile furnace = VehicleFixtures.furnaceCar();
+
+        // Rolling at half a block a tick: the overshoot is 0.25 / (2 x 0.5) = a quarter of a block, at
+        // every heat. A target a fifth of a block ahead is therefore already overshot, both ways.
+        final RiderIntent cold = PilotSteering.toward(
+                context(0.0D, 0.0D, rolling(0F, 0.5F), furnace, 1F), 0.0D, 0.2D);
+        final RiderIntent redlined = PilotSteering.toward(
+                context(0.0D, 0.0D, rolling(1F, 0.5F), furnace, 1F), 0.0D, 0.2D);
+
+        assertAll(
+                () -> assertEquals(cold.backward(), redlined.backward(),
+                        "the braking prediction is heat-blind, by design"),
+                () -> assertEquals(0.5F, furnace.brakingBlocksPerTickSquared(),
+                        "and the rate itself is untouched")
+        );
+    }
+
+    /** A stopped state at {@code heat}. */
+    private static @NotNull VehicleState hot(float heat) {
+        return new VehicleState(0F, 0F, 0F, TurnSide.NONE, heat, 0F, 0F);
+    }
+
+    /** A state rolling ahead at {@code speed}, at {@code heat}. */
+    private static @NotNull VehicleState rolling(float heat, float speed) {
+        return new VehicleState(speed, 0F, 0F, TurnSide.NONE, heat, 0F, 0F);
+    }
+
     // ------------------------------------------------------------------ refusals
 
     @Test

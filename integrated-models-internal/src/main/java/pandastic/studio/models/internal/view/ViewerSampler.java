@@ -8,8 +8,10 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.plugin.Plugin;
 import org.jetbrains.annotations.NotNull;
 import pandastic.studio.models.internal.sim.SimulationClock;
@@ -240,6 +242,67 @@ public final class ViewerSampler implements ViewerPublisher, Listener {
     @EventHandler(priority = EventPriority.MONITOR)
     public void onQuit(@NotNull PlayerQuitEvent event) {
         detach(event.getPlayer().getUniqueId());
+    }
+
+    /**
+     * A player came back from the death screen.
+     *
+     * <h2>Why a respawn re-attaches a sampler that was never detached</h2>
+     * Because the platform can have detached it silently, and this is the moment it happens. A repeating
+     * entity-scheduled task that comes up for execution while the entity's current handle reads
+     * {@code isRemoved()} does not run its body: it runs its <em>retired</em> callback and cancels itself
+     * permanently — {@code FoliaEntityScheduler$EntityScheduledTask.accept} on the 26.3 server, where the
+     * removed branch invokes {@code retired} and then parks the task in its cancelled state with no
+     * reschedule. A respawn is one of the two player transitions that put the handle through a removed
+     * state (the server removes the player from the level and re-adds them), so a sampler that catches
+     * the window dies, its retired callback runs {@link #detach}, and the player silently leaves the
+     * index until they relog. What that costs on a live server is not cosmetic: a viewer the index has
+     * lost holds <em>nothing</em>, so every model around them — including the vehicle they themselves
+     * are riding — reads "seen by nobody" whenever no other indexed player is in range, and everything
+     * gated on being seen (the simulation, the terrain probe before its occupancy term) switches off for
+     * exactly them, stably, with nothing logged.
+     *
+     * <p>{@link #attach} already replaces: it cancels any sampler the player still has before storing the
+     * new one. So re-attaching after a respawn whose window was <em>not</em> hit costs one re-dispatch
+     * and loses nothing, and the handler needs no way to tell the two cases apart — which is good,
+     * because there is none. The same reasoning, with the same event pair, is
+     * {@code InputRuntime}'s resync policy.
+     *
+     * @param event the respawn
+     */
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onRespawn(@NotNull PlayerRespawnEvent event) {
+        reattach(event.getPlayer());
+    }
+
+    /**
+     * A player arrived in another world.
+     *
+     * <p>The other transition that can put a player's handle through a removed state at a tick boundary —
+     * {@code CHANGED_DIMENSION} is a removal reason — and therefore the other moment a live sampler can
+     * silently retire; see {@link #onRespawn} for the mechanism. This handler runs on the thread that now
+     * owns the player, which is the one allowed to schedule on them.
+     *
+     * @param event the world change
+     */
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onChangedWorld(@NotNull PlayerChangedWorldEvent event) {
+        reattach(event.getPlayer());
+    }
+
+    /**
+     * Replaces {@code player}'s sampler if this sampler layer is running at all.
+     *
+     * <p>The started check is what {@link #onJoin} gets implicitly — an unregistered listener receives no
+     * events — restated here because these two handlers can race {@link #stop()} on another thread: an
+     * attach dispatched after the sweep would leave one orphan sampler nobody cancels. {@link #attach}'s
+     * own post-store re-check covers the remaining window.
+     */
+    private void reattach(@NotNull Player player) {
+        if (!isRunning()) {
+            return;
+        }
+        attach(player, this.settings.current().sampleIntervalTicks());
     }
 
     /**

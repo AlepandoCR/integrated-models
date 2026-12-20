@@ -3,6 +3,8 @@ package pandastic.studio.models.internal.render;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.Objects;
+import pandastic.studio.models.api.rig.AnimationOwnership;
+import pandastic.studio.models.api.render.EmissionCadence;
 
 /**
  * Everything the render layer reads out of configuration, as one immutable snapshot.
@@ -39,16 +41,33 @@ import java.util.Objects;
  *                                already keyframes. Operator-facing because the three answers are
  *                                different trade-offs rather than degrees of one, and which is wanted
  *                                depends on the models installed — see {@link AnimationOwnership},
- *                                which documents the two-writer defect this setting resolves
+ *                                which documents the two-writer defect this setting resolves. Note it is
+ *                                the <em>server-wide</em> answer: a rig may declare its own, and the
+ *                                emission path resolves the two through
+ *                                {@code Rig#animationOwnershipOr}
+ * @param viewerCadence           how often a <em>per-viewer</em> bone hold reaches one player, and with
+ *                                what interpolation window. A second cadence rather than a reuse of the
+ *                                pose cadence because the two are paid for differently: the pose
+ *                                cadence costs one packet per model, this one costs one per <em>viewer
+ *                                per model</em>, so an operator with forty players round a shopkeeper
+ *                                may want it slower without slowing anything else down. Built against
+ *                                the pose emission rate rather than the loop rate — a per-viewer pass
+ *                                happens inside a pose emission and nowhere else, so the pose rate is
+ *                                what its interval is counted in, and {@code EmissionCadence}'s own
+ *                                clean-multiple rule then means the two never drift apart. Its window
+ *                                covers its own interval, which is the whole protocol argument restated
+ *                                one level down
  */
 public record RenderSettings(
         float dirtyEpsilonRadians,
         int diagnosticBoneNameLimit,
-        @NotNull AnimationOwnership animationOwnership
+        @NotNull AnimationOwnership animationOwnership,
+        @NotNull EmissionCadence viewerCadence
 ) {
 
     public RenderSettings {
         Objects.requireNonNull(animationOwnership, "animationOwnership");
+        Objects.requireNonNull(viewerCadence, "viewerCadence");
         if (!Float.isFinite(dirtyEpsilonRadians) || dirtyEpsilonRadians < 0F) {
             // Zero is legitimate and documented — it means "emit every change" — but a negative or NaN
             // threshold makes every comparison in the tracker answer "unchanged", so a model would

@@ -18,16 +18,22 @@ import java.util.Objects;
  * it found and everything it passed over; the AI layer carries the sentence naming the server version and
  * every adapter it rejected; the input layer carries which of three reasons left it without packet-level
  * capture; both off-tick loops know the period they were dispatched at as well as the one the files now
- * ask for. So this command invents no health model of its own — it reads the seven things that already
- * know and prints them beside each other. The one figure nothing kept is what the last reload did, which
+ * ask for. So this command invents no health model of its own — it reads the parts that already
+ * know and prints them beside each other, one per component of {@link StatusSnapshot}. The one figure nothing kept is what the last reload did, which
  * is why {@link ReloadHistory} exists and is the only instrumentation this feature added.
  *
  * <h2>What it refuses to claim</h2>
- * Three figures are genuinely not readable from here and are named as gaps rather than guessed at; see
- * {@link StatusSnapshot.KnownGap}. The per-viewer culler in particular is built, tested and has no loop
- * and no viewer sampler, so a report that listed it among the working parts would be the worst possible
- * lie this command could ship: it would be read as "culling is on" by the one person deciding whether
- * their view settings do anything.
+ * Two figures are genuinely not readable from here and are named as gaps rather than guessed at; see
+ * {@link StatusSnapshot.KnownGap}. Both are structural rather than unfinished: no transform counter is
+ * reachable from the engine because the dependency runs backend → engine → api, and rig diagnostics are
+ * logged and then dropped rather than retained. Neither is a feature waiting to be wired, which is the
+ * distinction that keeps the list honest.
+ *
+ * <p>There used to be a third, saying the per-viewer culler was inert. It is not: {@code ModelRuntime}
+ * builds and starts its loop and its viewer sampler, and says so in the enable log. That constant was
+ * therefore printing the opposite of the truth under a heading promising otherwise, and was deleted with
+ * the rule that replaced it — a gap may only be added with the code path that makes it true, and has to
+ * be deleted by whatever makes it false. See {@link StatusSnapshot.KnownGap} for the full account.
  *
  * <h2>The name, the aliases and the description are not configuration</h2>
  * The same argument {@code ReloadCommand} sets out in full, and it applies unchanged. All three are this

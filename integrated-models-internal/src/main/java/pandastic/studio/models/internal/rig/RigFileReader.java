@@ -3,6 +3,7 @@ package pandastic.studio.models.internal.rig;
 import org.bukkit.configuration.ConfigurationSection;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import pandastic.studio.models.api.rig.AnimationOwnership;
 import pandastic.studio.models.api.rig.AxisLimits;
 import pandastic.studio.models.api.rig.ClipRole;
 import pandastic.studio.models.api.rig.PhysicsKind;
@@ -13,6 +14,8 @@ import pandastic.studio.models.api.rig.RigClips;
 import pandastic.studio.models.api.rig.RigKind;
 import pandastic.studio.models.api.rig.RigSeat;
 import pandastic.studio.models.api.locomotion.ArmSwingAxis;
+import pandastic.studio.models.api.locomotion.AuthoredGait;
+import pandastic.studio.models.api.locomotion.GaitRole;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -44,9 +47,11 @@ final class RigFileReader {
     // form of the key the author writes as `collision-radius`. The *_HELP strings carry the
     // author-facing spelling, because a warning that lists canonical forms helps nobody.
     private static final Set<String> TOP_LEVEL_KEYS = Set.of(
-            "name", "model", "kind", "bones", "armswingaxis", "handswingaxis", "seats", "clips");
+            "name", "model", "kind", "bones", "armswingaxis", "handswingaxis", "seats", "clips",
+            "gait", "animationownership");
     private static final String TOP_LEVEL_HELP =
-            "name, model, kind, bones, arm-swing-axis, hand-swing-axis, seats, clips";
+            "name, model, kind, bones, arm-swing-axis, hand-swing-axis, seats, clips, gait,"
+                    + " animation-ownership";
 
     private static final Set<String> BONE_KEYS = Set.of("parent", "physics", "animationowned");
     private static final String BONE_HELP = "parent, physics, animation-owned";
@@ -60,6 +65,21 @@ final class RigFileReader {
      * cannot be one this reader silently calls unknown.
      */
     private static final Set<String> CLIP_KEYS = clipKeys();
+
+    private static final Set<String> GAIT_KEYS = Set.of(
+            "enabled", "roles", "segments", "facing", "kneebend", "quadruped");
+    private static final String GAIT_HELP =
+            "enabled, roles, segments, facing, knee-bend, quadruped";
+
+    /**
+     * The keys the {@code gait.roles} block accepts, which are exactly the limb slots the gait can
+     * drive — derived from the enum rather than written out, so a role added there cannot be one this
+     * reader silently calls unknown.
+     */
+    private static final Set<String> GAIT_ROLE_KEYS = gaitRoleKeys();
+
+    private static final Set<String> SEGMENT_KEYS = Set.of("thigh", "shin");
+    private static final String SEGMENT_HELP = "thigh, shin";
 
     private static final Set<String> PHYSICS_KEYS = Set.of(
             "kind", "stiffness", "damping", "lag", "gravity", "mass", "wind",
@@ -131,10 +151,17 @@ final class RigFileReader {
             return RigLoadResult.failure(this.diagnostics);
         }
 
+        // Applied before the gait is read, because a gait role must name a bone that is actually in the
+        // rig: one the ceiling dropped would pass this reader and then be refused by the builder, which
+        // would cost the whole file over a bone the file was already told it had lost.
+        final List<ParsedBone> kept = enforceBoneCeiling(ordered);
+
         final ArmSwingAxis armSwingAxis = readArmSwingAxis(top);
         final ArmSwingAxis handSwingAxis = readHandSwingAxis(top);
         final RigKind kind = readRigKind(top);
+        final AnimationOwnership ownership = readAnimationOwnership(top);
         final RigClips clips = readClips(top);
+        final AuthoredGait gait = readGait(top, boneKeys(kept), animationOwnedKeys(kept));
         // Read against every bone the file declared, not against the ones that survived the ceiling: a
         // seat naming a bone is the rigger pointing at the wrong kind of element, and that is just as
         // true of a bone the ceiling dropped.
@@ -142,8 +169,8 @@ final class RigFileReader {
         if (hasErrors()) {
             return RigLoadResult.failure(this.diagnostics);
         }
-        return build(name, modelId, kind, enforceBoneCeiling(ordered), armSwingAxis, handSwingAxis,
-                seats, clips);
+        return build(name, modelId, kind, kept, armSwingAxis, handSwingAxis, seats, clips, gait,
+                ownership);
     }
 
     // ------------------------------------------------------------------------------------------
@@ -221,6 +248,293 @@ final class RigFileReader {
         }
         // Cannot throw: every blank was filtered above, which is the only thing RigClips refuses.
         return RigClips.of(clips);
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Gait
+    // ------------------------------------------------------------------------------------------
+
+    /**
+     * What the file says about walking, or {@link AuthoredGait#UNSTATED} if it says nothing.
+     *
+     * <p>Unstated is not a default here, it is the absence of a claim: a rig that says nothing is handed
+     * to the conventional limb names exactly as it was before this section existed. Which is why every
+     * failure below degrades to "this key said nothing" rather than to a substituted value — a facing
+     * invented after a typo would walk the model sideways, and the author would be looking at the one
+     * line in the file that reads correctly.
+     *
+     * @param boneKeys           the bones that survived into the rig, so a role naming something else
+     *                           can be reported rather than refused later by the builder
+     * @param animationOwnedKeys the bones a shipped clip keyframes, so that a role on one can be
+     *                           reported as the second writer it is
+     */
+    private @NotNull AuthoredGait readGait(
+            @NotNull Block top,
+            @NotNull Set<String> boneKeys,
+            @NotNull Set<String> animationOwnedKeys
+    ) {
+        final Object raw = top.get("gait");
+        if (raw == null) {
+            return AuthoredGait.UNSTATED;
+        }
+        if (!(raw instanceof ConfigurationSection section)) {
+            warn(null, "has a 'gait' key that is not a mapping of gait options (got " + describe(raw)
+                    + "); the gait is left unstated, so the conventional limb names decide it as before."
+                    + " Known keys here: " + GAIT_HELP + ".");
+            return AuthoredGait.UNSTATED;
+        }
+
+        final Block gait = block(section, GAIT_KEYS, GAIT_HELP, null, "the 'gait' block");
+        final AuthoredGait.Builder builder = AuthoredGait.builder();
+        final boolean enabled = flag(gait, "enabled", true, null, "the 'gait' block");
+        builder.enabled(enabled);
+        if (!enabled) {
+            // Everything else in the block is read anyway - the keys still have to be validated, and a
+            // rig that keeps a role table it has switched off is a reasonable thing to have in a file -
+            // but a reader of the file deserves to be told that none of it runs.
+            // In the author's own key order: a Block keeps what the file said in the order it said it,
+            // which is the order they will read the warnings against.
+            for (final String key : gait.values().keySet()) {
+                if (!"enabled".equals(key)) {
+                    warn(null, "sets '" + gait.spelled(key) + "' in a gait block that is disabled by"
+                            + " `enabled: false`; nothing reads it. Remove one or the other.");
+                }
+            }
+        }
+
+        readFacing(gait, builder);
+        readKneeBend(gait, builder);
+        if (gait.has("quadruped")) {
+            // Only when present: an absent key must leave the convention's guess alone, and `false` is
+            // a real statement - plenty of bipeds are built out of bones a quadruped convention matches.
+            builder.quadruped(flag(gait, "quadruped", false, null, "the 'gait' block"));
+        }
+
+        final Roles roles = readRoles(gait, builder, boneKeys, animationOwnedKeys);
+        readSegments(gait, builder, roles);
+        if (roles.present() && roles.accepted() == 0) {
+            // Not a fall back to the convention, deliberately. A file that opens a 'roles' block has
+            // taken the role table over, and reactivating name-guessing on it would mean one typo put
+            // the rig back under a convention its author was explicitly overriding - silently, since
+            // the convention would then find the very bones the file was trying to re-point.
+            warn(null, "has a gait 'roles' block in which no role could be used, so the gait is"
+                    + " switched off for this rig rather than handed back to the conventional limb"
+                    + " names: a file that states roles owns the whole role table. Fix the roles above,"
+                    + " or remove the 'roles' block to let the convention decide.");
+            builder.enabled(false);
+        }
+
+        try {
+            return builder.build();
+        } catch (final IllegalArgumentException refused) {
+            // Backstop, like the one in readPhysics: every rule AuthoredGait enforces is checked above
+            // with a message naming the key. Reaching this means the two disagree, and a rig with no
+            // gait still beats no rig.
+            warn(null, "has a gait the api refused (" + refused.getMessage() + "); the gait is left"
+                    + " unstated. This is a loader defect, not a file one.");
+            return AuthoredGait.UNSTATED;
+        }
+    }
+
+    /**
+     * The role table, which the file owns as a whole once it declares one.
+     *
+     * <p>Walked in {@link GaitRole} order, which is what lets the orphan check be a lookup rather than a
+     * second pass: a limb's upper segment always precedes the segments that hang off it in that order,
+     * so by the time a shin is read its thigh has already been accepted or dropped.
+     */
+    private @NotNull Roles readRoles(
+            @NotNull Block gait,
+            @NotNull AuthoredGait.Builder builder,
+            @NotNull Set<String> boneKeys,
+            @NotNull Set<String> animationOwnedKeys
+    ) {
+        final Object raw = gait.get("roles");
+        if (raw == null) {
+            return new Roles(false, 0, false);
+        }
+        if (!(raw instanceof ConfigurationSection section)) {
+            warn(null, "has a gait 'roles' key that is not a mapping of limb role to bone name (got "
+                    + describe(raw) + "); no role is stated, so the conventional limb names decide them."
+                    + " Known roles: " + GaitRole.names() + ".");
+            return new Roles(false, 0, false);
+        }
+
+        final Block entries = block(section, GAIT_ROLE_KEYS, GaitRole.names(), null,
+                "the gait's 'roles' block");
+        final String[] accepted = new String[GaitRole.COUNT];
+        int count = 0;
+        boolean kneed = false;
+        for (final GaitRole role : GaitRole.values()) {
+            final Object value = entries.get(canonical(role.key()));
+            if (value == null) {
+                continue;
+            }
+            if (value instanceof ConfigurationSection || value instanceof List<?>
+                    || value instanceof Map<?, ?>) {
+                warn(null, "gives the gait role '" + role.key() + "' something that is not a bone name"
+                        + " (got " + describe(value) + "); that role is left undriven.");
+                continue;
+            }
+            final String spelled = value.toString().trim();
+            if (spelled.isEmpty()) {
+                warn(null, "gives the gait role '" + role.key() + "' a blank bone name; that role is"
+                        + " left undriven. Remove the key instead.");
+                continue;
+            }
+
+            final String key = Rig.normalise(spelled);
+            if (!boneKeys.contains(key)) {
+                // The mistake this check exists to catch, and it is silent without it: a role resolves
+                // its bone against the rig, so a name the rig never declared is a limb that simply
+                // never moves - with the rest of the gait working, which is what makes it hard to see.
+                warn(null, "gives the gait role '" + role.key() + "' the bone '" + spelled
+                        + "', which this rig does not declare; that role is left undriven. A gait role"
+                        + " names one of this file's own bones - add it under 'bones' (`" + spelled
+                        + ": {}` is enough) if the model has it.");
+                continue;
+            }
+            final GaitRole upper = role.upperSegment();
+            if (upper != null && accepted[upper.ordinal()] == null) {
+                warn(null, "gives the gait role '" + role.key() + "' a bone but states no '"
+                        + upper.key() + "'; that role is left undriven. A segment has nothing to hang"
+                        + " from on its own - state both, or state only '" + upper.key()
+                        + "' for a one-piece limb.");
+                continue;
+            }
+            boolean taken = false;
+            for (int ordinal = 0; ordinal < GaitRole.COUNT && !taken; ordinal++) {
+                if (key.equals(accepted[ordinal])) {
+                    warn(null, "gives the bone '" + spelled + "' to both '" + GaitRole.at(ordinal).key()
+                            + "' and '" + role.key() + "'; the second is left undriven. Locomotion"
+                            + " writes absolute rotations, so one role would silently overwrite the"
+                            + " other rather than blend with it.");
+                    taken = true;
+                }
+            }
+            if (taken) {
+                continue;
+            }
+            if (animationOwnedKeys.contains(key)) {
+                // Warned about and kept, exactly like physics on an animation-owned bone, and for the
+                // same reason it is not an error: the author may know that the clip and the gait move
+                // this bone on different axes. What they cannot know is that we are here at all.
+                warn(null, "gives the gait role '" + role.key() + "' the bone '" + spelled
+                        + "', which this rig marks animation-owned. Both write the same bone: the"
+                        + " model's own clip sends one pose and the walk cycle sends another, in the"
+                        + " same frame, and the last one there wins - which reads as a limb that"
+                        + " flickers. For a model that ships its own walk, `enabled: false` on this"
+                        + " gait block is usually the answer rather than a role.");
+            }
+
+            builder.bone(role, spelled);
+            accepted[role.ordinal()] = key;
+            count++;
+            kneed |= role == GaitRole.LEFT_SHIN || role == GaitRole.RIGHT_SHIN;
+        }
+        return new Roles(true, count, kneed);
+    }
+
+    /**
+     * The leg's segment lengths in blocks, both or neither.
+     *
+     * <p>Not range-checked here: the range is the operator's {@code BindingBounds}, which this loader is
+     * not given because it is a statement about the scale a server's models are authored at while a rig
+     * file is portable. The binding layer checks the pair against that server's range when it attaches
+     * the gait, and <em>throws</em> there rather than falling back to a measurement — a stated length is
+     * the one number in this block that silently produces a plausible-looking wrong walk, so it is worth
+     * being loud about.
+     */
+    private void readSegments(
+            @NotNull Block gait,
+            @NotNull AuthoredGait.Builder builder,
+            @NotNull Roles roles
+    ) {
+        final Object raw = gait.get("segments");
+        if (raw == null) {
+            return;
+        }
+        if (!(raw instanceof ConfigurationSection section)) {
+            warn(null, "has a gait 'segments' key that is not a mapping of " + SEGMENT_HELP + " (got "
+                    + describe(raw) + "); the lengths are measured off the model instead.");
+            return;
+        }
+
+        final Block segments = block(section, SEGMENT_KEYS, SEGMENT_HELP, null,
+                "the gait's 'segments' block");
+        final Object rawThigh = segments.get("thigh");
+        final Object rawShin = segments.get("shin");
+        if (rawThigh == null || rawShin == null) {
+            warn(null, "has a gait 'segments' block that states "
+                    + (rawThigh == null && rawShin == null ? "neither 'thigh' nor 'shin'"
+                    : rawThigh == null ? "'shin' but not 'thigh'" : "'thigh' but not 'shin'")
+                    + "; the lengths are measured off the model instead. The two-bone solve needs the"
+                    + " pair - one length alone places the ankle at an unknown distance from the hip,"
+                    + " which is a wrong answer rather than half of one.");
+            return;
+        }
+
+        final Float thigh = asFloat(rawThigh);
+        final Float shin = asFloat(rawShin);
+        if (thigh == null || shin == null || !positive(thigh) || !positive(shin)) {
+            warn(null, "has a gait 'segments' block whose lengths are not both positive numbers of"
+                    + " blocks (thigh " + describe(rawThigh) + ", shin " + describe(rawShin)
+                    + "); the lengths are measured off the model instead.");
+            return;
+        }
+        if (roles.present() && !roles.kneed()) {
+            // Worth a warning precisely because it is harmless. Only a kneed leg solves with lengths,
+            // so the author has spent an afternoon measuring a model for a value nothing consumes.
+            warn(null, "states gait segment lengths but no 'left_shin' or 'right_shin' role, and only"
+                    + " a kneed leg is solved with inverse kinematics; the lengths have no effect.");
+        }
+        builder.segments(thigh, shin);
+    }
+
+    /** Which way the mesh was pointed, in degrees. Any finite value is a direction; a bearing wraps. */
+    private void readFacing(@NotNull Block gait, @NotNull AuthoredGait.Builder builder) {
+        final Object raw = gait.get("facing");
+        if (raw == null) {
+            return;
+        }
+        final Float degrees = asFloat(raw);
+        if (degrees == null || !Float.isFinite(degrees)) {
+            warn(null, "has a gait 'facing' that is not a finite number of degrees (got "
+                    + describe(raw) + "); the rig is read as pointing the way the gait assumes."
+                    + " A facing is a bearing measured like a yaw: 180 for a mesh modelled backwards.");
+            return;
+        }
+        builder.facing(degrees);
+    }
+
+    /**
+     * Which way the knees fold.
+     *
+     * <p>The one value in this block that is clamped rather than dropped, and it is the clamp with the
+     * least room to be wrong: the key selects between two directions, so any non-zero number names one
+     * of them unambiguously and reading its sign is strictly more useful than ignoring the key.
+     */
+    private void readKneeBend(@NotNull Block gait, @NotNull AuthoredGait.Builder builder) {
+        final Object raw = gait.get("kneebend");
+        if (raw == null) {
+            return;
+        }
+        final Float sign = asFloat(raw);
+        if (sign == null || !Float.isFinite(sign) || sign == 0F) {
+            warn(null, "has a gait '" + gait.spelled("kneebend") + "' that names no direction (got "
+                    + describe(raw) + "); the knees are left folding the default way. Write 1 or -1.");
+            return;
+        }
+        if (sign != 1F && sign != -1F) {
+            warn(null, "has a gait '" + gait.spelled("kneebend") + "' of " + sign
+                    + "; it selects a direction rather than a scale, so it is read as "
+                    + (int) Math.signum(sign) + ".");
+        }
+        builder.kneeBendSign(Math.signum(sign));
+    }
+
+    /** What {@link #readRoles} found, which is what decides whether the file owns the role table. */
+    private record Roles(boolean present, int accepted, boolean kneed) {
     }
 
     // ------------------------------------------------------------------------------------------
@@ -940,15 +1254,23 @@ final class RigFileReader {
             @NotNull ArmSwingAxis armSwingAxis,
             @NotNull ArmSwingAxis handSwingAxis,
             @NotNull List<RigSeat> seats,
-            @NotNull RigClips clips
+            @NotNull RigClips clips,
+            @NotNull AuthoredGait gait,
+            @Nullable AnimationOwnership ownership
     ) {
         try {
             final Rig.Builder builder = Rig.builder(
                     name, modelId, this.settings.rigBounds(), this.settings.profileBounds());
             builder.kind(kind);
+            // Only when the file said something. Calling it with a resolved default would turn the
+            // rig's silence into a declaration; see Rig#animationOwnership().
+            if (ownership != null) {
+                builder.animationOwnership(ownership);
+            }
             builder.armSwingAxis(armSwingAxis);
             builder.handSwingAxis(handSwingAxis);
             builder.clips(clips);
+            builder.gait(gait);
             builder.seatBounds(this.settings.seatBounds());
             for (final ParsedBone bone : ordered) {
                 builder.bone(bone.key(), bone.parentKey(), bone.physics(), bone.animationOwned());
@@ -980,6 +1302,38 @@ final class RigFileReader {
             error(null, refused.getMessage() + ".");
             return ArmSwingAxis.PITCH;
         }
+    }
+
+    /**
+     * What this rig wants done with its own {@code animation-owned} bones, or {@code null} to follow
+     * {@code render.yml}.
+     *
+     * <h2>Why absent and {@code renderer} must stay different answers</h2>
+     * {@code null} is not {@link AnimationOwnership#RENDERER}. A rig that omits the key follows the
+     * server-wide policy for ever, including across a reload that changes it; a rig that writes
+     * {@code renderer} is pinned to that whatever the file says. Collapsing the two would make a rig
+     * author's silence into a decision, which is precisely the mistake the server-wide key made for
+     * every rig at once.
+     *
+     * <h2>Hard on an unknown spelling, like {@code kind} and unlike almost everything else here</h2>
+     * The policy decides whether an animated bone is written by one writer or two, so a typo that fell
+     * back would produce a model that flickers while the file says it should not — the same shape as a
+     * vehicle whose seats were quietly discarded. {@code ConfigMapper} refuses the same spelling in
+     * {@code render.yml} for the same reason, and a rig file gets the same treatment rather than the
+     * clamp-and-warn a <em>coefficient</em> gets: there is nothing to clamp a policy to.
+     */
+    private @Nullable AnimationOwnership readAnimationOwnership(@NotNull Block top) {
+        final String value = text(top, "animationownership");
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        final AnimationOwnership parsed = AnimationOwnership.parse(value);
+        if (parsed == null) {
+            error(null, "has `animation-ownership: " + value + "`, which names no policy."
+                    + " Use one of " + AnimationOwnership.keys()
+                    + ", or omit the key to follow animationOwnedBonePolicy in render.yml.");
+        }
+        return parsed;
     }
 
     private @NotNull ArmSwingAxis readHandSwingAxis(@NotNull Block top) {
@@ -1084,11 +1438,12 @@ final class RigFileReader {
     }
 
     /**
-     * A boolean option, defaulting to {@code false} when absent and when unreadable.
+     * A boolean option that is absent until claimed, which is most of them.
      *
-     * <p>Both flags this format has — a bone's {@code animation-owned} and a seat's {@code driver} —
-     * default to false, and in both cases false is the absence of a claim rather than a chosen value:
-     * a bone nobody said was animated, a seat nobody said steers.
+     * <p>A bone's {@code animation-owned}, a seat's {@code driver} and the gait's {@code quadruped} all
+     * default to false, and in all three cases false is the absence of a claim rather than a chosen
+     * value: a bone nobody said was animated, a seat nobody said steers, a model nobody said walks on
+     * four legs.
      *
      * @param what how to name the block in a warning, e.g. {@code bone 'tail'}
      */
@@ -1098,9 +1453,28 @@ final class RigFileReader {
             @Nullable String boneName,
             @NotNull String what
     ) {
+        return flag(block, key, false, boneName, what);
+    }
+
+    /**
+     * The same, for the one flag whose absence means {@code true}.
+     *
+     * <p>{@code gait.enabled} is a switch rather than a claim: the thing it turns off has been running
+     * on every rig that matched the name convention since before the key existed, so an absent key has
+     * to keep meaning "on". Note that an <em>unreadable</em> value falls back to the same default rather
+     * than to false, with a warning: reading {@code enabled: yes} as "off" would take the gait away from
+     * a file that was trying to ask for it.
+     */
+    private boolean flag(
+            @NotNull Block block,
+            @NotNull String key,
+            boolean fallback,
+            @Nullable String boneName,
+            @NotNull String what
+    ) {
         final Object raw = block.get(key);
         if (raw == null) {
-            return false;
+            return fallback;
         }
         if (raw instanceof Boolean value) {
             return value;
@@ -1113,8 +1487,13 @@ final class RigFileReader {
             return false;
         }
         warn(boneName, "has a '" + block.spelled(key) + "' in " + what + " that is not true or false"
-                + " (got " + describe(raw) + "); read as false.");
-        return false;
+                + " (got " + describe(raw) + "); read as " + fallback + ".");
+        return fallback;
+    }
+
+    /** Whether a length a file stated is a length at all. */
+    private static boolean positive(float value) {
+        return Float.isFinite(value) && value > 0F;
     }
 
     /** Numbers, and strings that are numbers. Anything else is {@code null}. */
@@ -1173,10 +1552,30 @@ final class RigFileReader {
         return keys;
     }
 
+    /** The bones the file says a shipped clip keyframes, by the key the rig matches on. */
+    private static @NotNull Set<String> animationOwnedKeys(@NotNull List<ParsedBone> declared) {
+        final Set<String> keys = new LinkedHashSet<>();
+        for (final ParsedBone bone : declared) {
+            if (bone.animationOwned()) {
+                keys.add(bone.key());
+            }
+        }
+        return keys;
+    }
+
     /** The {@code clips} block's keys, canonicalised, derived from the roles themselves. */
     private static @NotNull Set<String> clipKeys() {
         final Set<String> keys = LinkedHashSet.newLinkedHashSet(ClipRole.COUNT);
         for (final ClipRole role : ClipRole.values()) {
+            keys.add(canonical(role.key()));
+        }
+        return Set.copyOf(keys);
+    }
+
+    /** The {@code gait.roles} block's keys, canonicalised, derived from the roles themselves. */
+    private static @NotNull Set<String> gaitRoleKeys() {
+        final Set<String> keys = LinkedHashSet.newLinkedHashSet(GaitRole.COUNT);
+        for (final GaitRole role : GaitRole.values()) {
             keys.add(canonical(role.key()));
         }
         return Set.copyOf(keys);

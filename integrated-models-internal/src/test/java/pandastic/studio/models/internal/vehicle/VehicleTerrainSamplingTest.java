@@ -160,16 +160,81 @@ class VehicleTerrainSamplingTest {
     // ------------------------------------------------------------------ the viewer gate
 
     @Test
-    void aVehicleNoViewerHoldsReadsNoBlocksAtAll() {
+    void anUnriddenVehicleNoViewerHoldsReadsNoBlocksAtAll() {
         // The largest saving, and the one the culler earns: what the terrain reaction produces is a lean,
-        // a pitch and a step up on a model, so for a model nobody holds the right number of block reads
-        // is zero. The vehicle is being driven throughout, which is the point — this is not the deadband
-        // suppressing a parked cart, it is a moving vehicle nobody can see.
+        // a pitch and a step up on a model, so for a model nobody holds AND nobody rides the right number
+        // of block reads is zero. Every other threshold is zero here so that the suppression being
+        // asserted is the viewer gate's and nothing else's — the seen control run proves it, by reading
+        // on every one of the same twenty steps.
+        final TerrainSampling whenSeen = new TerrainSampling(0F, 0F, 0, 40, true);
+
+        final int unseen = countProbes(whenSeen, 20, terrainProfile(), false, false);
+        final int seen = countProbes(whenSeen, 20, terrainProfile(), false, true);
+
+        assertAll(
+                () -> assertEquals(0, unseen, "nobody holds it and nobody rides it: zero block reads"),
+                () -> assertEquals(20, seen,
+                        "the same vehicle, held by a viewer, reads every step — so the zero above was"
+                                + " the viewer gate and not a deadband")
+        );
+    }
+
+    @Test
+    void aRiddenVehicleReadsTheGroundWhateverTheViewerBookkeepingSays() {
+        // The correction the live server paid for. "No viewer holds it" is not a fact this layer can
+        // observe — it is the far end of the view layer's per-player sampling, and when that index
+        // silently lost a player, their own sled accelerated, steered and boosted perfectly and never
+        // climbed a block again: the gate suppressed every reading, a reused reading arms no climb, and
+        // nothing logged any of it. A rider sits ON the model, so "ridden implies seen" is a fact the
+        // step owns through its own seats — asserted here as exact equality with the seen run, because
+        // the claim is not "it reads a bit": it is that the viewer bookkeeping has no effect at all on a
+        // ridden vehicle's readings.
         final TerrainSampling whenSeen = new TerrainSampling(0.25F, 15F, 2, 40, true);
 
-        final int probes = countProbes(whenSeen, 20, terrainProfile(), true, false);
+        final int unseen = probesOnceBoarded(whenSeen, 20, false);
+        final int seen = probesOnceBoarded(whenSeen, 20, true);
 
-        assertEquals(0, probes);
+        assertAll(
+                () -> assertTrue(unseen > 0, "a ridden vehicle reads the ground even held by nobody"),
+                () -> assertEquals(seen, unseen,
+                        "and exactly as often as a seen one: the rider IS the viewer")
+        );
+    }
+
+    /**
+     * How many readings {@code steps} one-tick steps take with a driver already aboard.
+     *
+     * <p>Unlike {@link #countProbes}, the boarding happens <em>before</em> the seeding step, so the two
+     * runs of the equality test seed the {@link TerrainSampleGate} on the same step: in the general
+     * helper the seeding step is unridden, which means an unseen run leaves the gate unseeded there and
+     * takes its first reading one step later — a phase difference that is the seeding order's, not the
+     * viewer bookkeeping's, and exactly the kind of near-miss an equality over twenty steps exists to
+     * keep out of this suite's claims.
+     */
+    private int probesOnceBoarded(TerrainSampling sampling, int steps, boolean seen) {
+        final FakeVehicleHost ownHost = new FakeVehicleHost();
+        final FakeVehicleVisual ownVisual = new FakeVehicleVisual(ownHost.sharedJournal())
+                .locators(VehicleFixtures.locators())
+                .hasViewers(seen);
+        final VehicleFixtures.SteppableClock ownClock = new VehicleFixtures.SteppableClock();
+        ownHost.at(0D, GROUND_Y, 0D, 0F).terrain(GROUND_Y, GROUND_Y);
+
+        final VehicleImpl vehicle = new VehicleImpl(VehicleFixtures.rig(), terrainProfile(), ownHost,
+                ownVisual, VehicleSettingsSource.fixed(VehicleFixtures.settingsWithSampling(sampling)),
+                ownClock, (message, thrown) -> this.logged.add(thrown), SeatChartSink.NONE,
+                stopped -> this.stoppedCount.incrementAndGet());
+        assertTrue(vehicle.start());
+        ownHost.holding(RiderIntent.ofBits(RiderIntent.FORWARD_BIT));
+        assertTrue(vehicle.board(StubPlayer.named("driver")).isAboard());
+        // The seeding step, now ridden in both runs, so the gate is seeded on it in both.
+        ownHost.runOnce();
+        ownHost.clearProbeCount();
+
+        for (int step = 0; step < steps; step++) {
+            ownClock.advanceTicks(1);
+            ownHost.runOnce();
+        }
+        return ownHost.probeCount();
     }
 
     @Test
@@ -177,10 +242,11 @@ class VehicleTerrainSamplingTest {
         // The repair, which is what makes the trade acceptable: an unseen vehicle does not climb, so one
         // driven at a kerb stops at it — and the first step a viewer holds it, it reads the ground, arms
         // the step and drives on. What a player arriving finds is a vehicle that moves, not one stuck.
-        final TerrainSampling whenSeen = new TerrainSampling(0.25F, 15F, 2, 40, true);
+        // Unridden since the occupancy exemption, because a ridden vehicle is never unseen; zero
+        // deadbands for the reason the zero-read test has them.
+        final TerrainSampling whenSeen = new TerrainSampling(0F, 0F, 0, 40, true);
         this.visual.hasViewers(false);
-        final VehicleImpl vehicle = primed(terrainProfile(), whenSeen);
-        drive(vehicle);
+        primed(terrainProfile(), whenSeen);
         this.host.clearProbeCount();
         this.clock.advanceTicks(1);
         this.host.runOnce();
@@ -193,6 +259,35 @@ class VehicleTerrainSamplingTest {
         assertAll(
                 () -> assertEquals(0, whileUnseen),
                 () -> assertEquals(1, this.host.probeCount())
+        );
+    }
+
+    @Test
+    void aRiddenUnseenVehicleStillArmsTheClimbItIsDrivenAt() {
+        // The reported symptom, end to end: a sled whose model the viewer index has lost, driven at a
+        // one-block kerb. Before the occupancy exemption this vehicle read nothing, a reused reading
+        // arms no climb, and the sled sat against the face for ever while its speed and steering worked
+        // perfectly. Now the rider's own presence keeps the readings coming and the kerb is climbed.
+        final TerrainSampling whenSeen = new TerrainSampling(0.25F, 15F, 2, 40, true);
+        this.visual.hasViewers(false);
+        this.host.at(0D, GROUND_Y, 0D, 0F).terrain(GROUND_Y, GROUND_Y + 1.0D);
+        final VehicleProfile climbing = VehicleFixtures.terrainProfile(
+                VehicleKind.GROUND, VehicleFixtures.snapping(0F, 0F, 0F, 1F, 1));
+        final VehicleImpl vehicle = primed(climbing, whenSeen);
+        drive(vehicle);
+        this.host.clearProbeCount();
+
+        // Exactly one step, because the scripted hillside never changes: every fresh reading of it
+        // reports the same kerb, so a longer run would be measuring how often the deadband lets the
+        // eternal kerb re-arm rather than whether a ridden unseen vehicle climbs at all.
+        this.clock.advanceTicks(1);
+        this.host.runOnce();
+
+        assertAll(
+                () -> assertEquals(1, this.host.probeCount(), "it read the ground with no viewer"),
+                () -> assertEquals(GROUND_Y + 1.0D, this.host.y(), EPSILON,
+                        () -> "a one-tick climb puts the root on top of the kerb: y=" + this.host.y()),
+                () -> assertFalse(vehicle.getAttitude().isClimbing(), "and the climb is finished")
         );
     }
 
@@ -289,6 +384,61 @@ class VehicleTerrainSamplingTest {
         );
     }
 
+    // ------------------------------------------------------------------ how far one reading looks
+
+    @Test
+    void theProbeLooksFurtherForAVehicleThatIsMovingAndNoFurtherForOneThatIsNot() {
+        // The look-ahead derivation reaching the host, which is the only place it is visible: the run is
+        // the caller's, computed from the vehicle's own speed and the ticks its climb takes. A parked
+        // vehicle reads the one column it is about to enter — exactly what every vehicle read before the
+        // run could grow, so the saving the deadband makes is not spent here — and a moving one reads
+        // far enough ahead to have started rising before it arrives.
+        final TerrainSampling sampling = new TerrainSampling(0F, 0F, 2, 40, 4, false);
+        final VehicleProfile climbing = VehicleFixtures.terrainProfile(
+                VehicleKind.GROUND, VehicleFixtures.snapping(0F, 24F, 0F, 1F, 4));
+        this.host.at(0D, GROUND_Y, 0D, 0F).terrain(GROUND_Y, GROUND_Y);
+        final VehicleImpl vehicle = primed(climbing, sampling);
+        final float parked = this.host.lastRunBlocks();
+
+        drive(vehicle);
+        for (int tick = 0; tick < 8; tick++) {
+            this.clock.advanceTicks(1);
+            this.host.runOnce();
+        }
+
+        assertAll(
+                () -> assertEquals(TerrainSample.PROBE_RUN_BLOCKS, parked, EPSILON,
+                        "a vehicle that is not moving has no arrival to get ahead of"),
+                () -> assertTrue(vehicle.getState().forwardSpeedBlocksPerTick() > 0F,
+                        "the fixture rider has to have got it moving"),
+                () -> assertTrue(this.host.lastRunBlocks() > TerrainSample.PROBE_RUN_BLOCKS,
+                        () -> "a moving vehicle looks past the next column: "
+                                + this.host.lastRunBlocks())
+        );
+    }
+
+    @Test
+    void aVehicleThatCannotClimbNeverLooksPastTheColumnItIsEntering() {
+        // The whole of the longer run is for the climb: a grade is a target the model blends toward, so
+        // reading it a reading late costs a lean that arrives late and nothing else. A boat, a flyer and
+        // a ground vehicle with no step height therefore pay nothing at all for the look-ahead, however
+        // fast they are going.
+        final TerrainSampling sampling = new TerrainSampling(0F, 0F, 2, 40, 4, false);
+        this.host.at(0D, GROUND_Y, 0D, 0F).terrain(GROUND_Y, GROUND_Y);
+        final VehicleImpl vehicle = primed(terrainProfile(), sampling);
+
+        drive(vehicle);
+        for (int tick = 0; tick < 8; tick++) {
+            this.clock.advanceTicks(1);
+            this.host.runOnce();
+        }
+
+        assertAll(
+                () -> assertTrue(vehicle.getState().forwardSpeedBlocksPerTick() > 0F),
+                () -> assertEquals(TerrainSample.PROBE_RUN_BLOCKS, this.host.lastRunBlocks(), EPSILON)
+        );
+    }
+
     @Test
     void aClimbAlreadyInFlightKeepsAdvancingOnAReusedReading() {
         // The other side of that gate, and it is not symmetric. A climb in flight was armed from a
@@ -302,7 +452,11 @@ class VehicleTerrainSamplingTest {
 
         final TerrainSolver.Motion armed = TerrainSolver.respond(TerrainAttitude.LEVEL, sample,
                 climbing, VehicleState.STOPPED, VehicleState.STOPPED, 1F, true);
+        // The vehicle went where it was sent, which is what the control step observes on its next pass
+        // and what the climb's servo measures itself against. The terrain numbers are not re-read; this
+        // is the one number a suppressed step still refreshes. See TerrainSample#observe.
         sample.markReused();
+        sample.observe(GROUND_Y + armed.rise());
         final TerrainSolver.Motion continued = TerrainSolver.respond(armed.next(), sample,
                 climbing, VehicleState.STOPPED, VehicleState.STOPPED, 1F, true);
 
@@ -310,6 +464,48 @@ class VehicleTerrainSamplingTest {
                 () -> assertEquals(0.25D, armed.rise(), EPSILON, "a quarter of the block per tick"),
                 () -> assertEquals(0.25D, continued.rise(), EPSILON, "and the next quarter"),
                 () -> assertTrue(continued.next().isClimbing())
+        );
+    }
+
+    @Test
+    void aClimbThatTheWorldUndidIsReCommandedRatherThanLost() {
+        // The reason a rise is a servo and not an increment, and the whole of the fix for a vehicle that
+        // climbed in water and never on land. Our displacement is a translation, not a velocity: the root
+        // entity's own tick then applies gravity from a velocity that keeps growing, so an open-loop
+        // quarter of a block a tick is met by a fall of 0.078 on the first tick and more on each one
+        // after. The plan still advances on its own clock — this is not a slower climb — but what each
+        // step writes is the gap to where the plan says the vehicle should be, so the fall is made up
+        // instead of being silently subtracted from the block.
+        final VehicleProfile climbing = VehicleFixtures.terrainProfile(
+                VehicleKind.GROUND, VehicleFixtures.snapping(0F, 0F, 0F, 1F, 4));
+        final TerrainSample sample = new TerrainSample();
+        sample.set(GROUND_Y, GROUND_Y, true, GROUND_Y + 1.0D);
+
+        // One tick of an armour stand's gravity, which is the fall the first tick of a climb meets.
+        final double fall = 0.0784D;
+        double y = GROUND_Y;
+        TerrainAttitude carried = TerrainAttitude.LEVEL;
+        double written = 0.0D;
+        for (int tick = 0; tick < 4; tick++) {
+            sample.observe(y);
+            final TerrainSolver.Motion motion = TerrainSolver.respond(carried, sample, climbing,
+                    VehicleState.STOPPED, VehicleState.STOPPED, 1F, true);
+            written += motion.rise();
+            y = y + motion.rise() - fall;
+            carried = motion.next();
+            sample.markReused();
+        }
+
+        final double reached = y;
+        final double commanded = written;
+        final TerrainAttitude finished = carried;
+        assertAll(
+                () -> assertFalse(finished.isClimbing(), "the plan finishes in its own four ticks"),
+                () -> assertEquals(1.0D - fall, reached - GROUND_Y, EPSILON,
+                        "the vehicle is a block higher but for the last tick's fall, which the step"
+                                + " after this one would make up if the ground had not caught it"),
+                () -> assertTrue(commanded > 1.0D,
+                        () -> "more than a block was written, because the fall was made up: " + commanded)
         );
     }
 

@@ -26,9 +26,12 @@ import java.util.Set;
  * name: windswept_banner     # optional, defaults to the file name
  * model: banner              # required: the model id the renderer knows
  * kind: vehicle              # optional: creature (default), vehicle or decoration
+ * animation-ownership: compose  # optional: THIS rig's answer, overriding render.yml
  * clips:                     # optional: the model's OWN animations, per locomotion state
  *   idle: idle
  *   walk: walk
+ * gait:                      # optional: what this rig says about walking
+ *   enabled: false           # ... including that it does not
  * bones:
  *   pole: {}                 # a root, with no physics: an anchor for bones that have some
  *   tail:
@@ -47,7 +50,7 @@ import java.util.Set;
  * {@link #EXAMPLE} is a complete, commented file covering every physics kind and every option; it is
  * the format's reference, and a test asserts that it loads without a single diagnostic.
  *
- * <h2>Three sections that are not about how a bone moves</h2>
+ * <h2>Four sections that are not about how a bone moves</h2>
  * <ul>
  *   <li>{@code kind} gates the rest of the format instead of tuning anything. A
  *       {@link pandastic.studio.models.api.rig.RigKind#VEHICLE} is the only kind that may declare
@@ -68,7 +71,35 @@ import java.util.Set;
  *       this plugin sends {@code bind ∘ physics} inside one frame, and the display keeps whichever
  *       arrived last. Nothing in the loader can see inside a {@code .bbmodel}, so the file is where
  *       that overlap gets declared — and a bone that declares both physics and animation ownership is
- *       warned about, naming the bone and the kind.</li>
+ *       warned about, naming the bone and the kind.
+ *       <p>{@code animation-ownership} is the same subject from the other end: what to <em>do</em> about
+ *       the overlap, for this rig alone. Without it the answer is {@code render.yml}'s
+ *       {@code animationOwnedBonePolicy}, which is server-wide — so two model packs authored by two
+ *       riggers had to share one answer, and whichever answer was chosen the second pack was wrong.
+ *       <strong>Omitting the key is not {@code renderer}</strong>: an absent key follows a reload of
+ *       {@code render.yml} and a declared one does not. An unknown spelling is an
+ *       <strong>error</strong>, for {@code kind}'s reason.</li>
+ *   <li>{@code gait} says what the walk cycle may do with this rig: which bone fills each limb role, how
+ *       long the leg segments are, which way the mesh was pointed, whether the model is a quadruped —
+ *       and, first of all, whether it walks at all. Everything in it is optional and
+ *       <strong>absence is not a default</strong>: a rig that states nothing is driven by the
+ *       conventional limb names exactly as it was before the section existed. Three rules are worth
+ *       knowing before writing one, and all three exist because the alternative is silent:
+ *       <ul>
+ *         <li>{@code enabled: false} is the whole point of the section. A model whose bones happen to
+ *             be called {@code torso} and {@code leftleg} is driven by a synthesised gait the moment
+ *             the convention recognises them, and for a model that ships a keyframed walk that is a
+ *             second writer to the same display rather than a blend. Before this key there was no way
+ *             to decline.</li>
+ *         <li>A {@code roles} block makes the file own the <strong>whole</strong> role table: no role is
+ *             filled by convention once one is stated. All-or-nothing because the two tables are not
+ *             independent — the convention would bind a bone the file gave to another role, and two
+ *             roles on one bone is a refusal rather than a blend.</li>
+ *         <li>Stated {@code segments} beat the measurement the binding layer would otherwise take off
+ *             the live model, and are the one value in the section that is <em>not</em> clamped here:
+ *             the range is the operator's, this loader is not given it, and a pair outside it throws
+ *             at bind time naming the range rather than quietly reverting to a measurement.</li>
+ *       </ul></li>
  * </ul>
  *
  * <p>The hierarchy is written <strong>once</strong>: a bone names its parent and nothing nests. That
@@ -109,6 +140,15 @@ import java.util.Set;
  *       rig that is not a vehicle is dropped whole, with a warning naming {@code kind} — the likely
  *       mistake is a forgotten {@code kind: vehicle}, and reading it as a vehicle anyway would make a
  *       creature rideable on the strength of a key the file never wrote.</li>
+ *   <li>A gait key that cannot be read loses that <strong>key</strong>, not the gait, and what it falls
+ *       back to is "the file said nothing" rather than a substituted value — a facing invented after a
+ *       typo would walk the model sideways while the line in the file still read correctly. A role
+ *       naming a bone the rig does not declare, an orphaned limb segment, two roles on one bone and a
+ *       half-stated segment pair are all reported and dropped. The one exception is {@code knee-bend},
+ *       which is clamped to the sign of whatever number it names, because the key selects between two
+ *       directions and any non-zero value names one of them. A {@code roles} block in which nothing
+ *       survived switches the gait <em>off</em> rather than falling back to the convention: the file
+ *       took the table over, and one typo must not quietly hand the rig back to name-guessing.</li>
  *   <li>Bones past {@link pandastic.studio.models.api.rig.RigBounds#maxBones()} are
  *       <strong>dropped</strong> from the deep end, with a warning naming how many were lost. The list
  *       is in topological order by then, so a dropped bone's descendants go with it and what is left is
@@ -174,6 +214,19 @@ public final class RigLoader {
             # banner on a pole is really a `decoration`; pick the kind your model actually is.
             kind: vehicle
 
+            # What THIS rig wants done with its own `animation-owned` bones, overriding render.yml's
+            # server-wide `animationOwnedBonePolicy`. One of:
+            #   renderer - never write an animation-owned bone, so the authored clip plays untouched
+            #   compose  - add our physics on top of the clip's live rotation
+            #   override - write it absolutely and let the two writers race (pre-3.6 behaviour)
+            #
+            # The key exists because the right answer is a property of how a particular rigger authored
+            # a particular model, and a server with two model packs has two right answers. OMITTING it
+            # is NOT the same as writing `renderer`: a rig that says nothing follows render.yml for
+            # ever, including across a reload that changes it, and a rig that names a policy is pinned
+            # to it. An unrecognised spelling is an error rather than a fallback.
+            animation-ownership: compose
+
             # The model's OWN animations, bound to the three locomotion states the pipeline can tell
             # apart. Optional, and every state is optional on its own: bind what the model ships.
             #
@@ -190,6 +243,85 @@ public final class RigLoader {
               idle: idle
               walk: walk
               # run: running         # omitted roles are simply not bound
+
+            # What this rig says about walking. Every key is optional, and an absent key is NOT a
+            # default: a rig that says nothing is driven by the conventional limb names - `body`/`torso`,
+            # `left_leg`, `leftarm_low` and a dozen more - exactly as it was before this section existed.
+            #
+            # `enabled` is the key most files want. A synthesised walk cycle starts the moment the
+            # convention recognises a bone name, and for a model that ships its own keyframed walk that
+            # is wrong twice over: the renderer is already posing those bones, and both writers aim at
+            # the same display inside one frame, so the limb flickers between two poses instead of
+            # blending. Write `enabled: false` and the convention is not consulted at all. Every animal
+            # rig shipped with this plugin does exactly that.
+            gait:
+              enabled: true
+
+              # How far the mesh is turned from the direction its owner walks in, measured like a yaw:
+              # 180 for a model built facing backwards, 90 for one built facing its owner's right. It is
+              # per-rig data rather than a server setting because it records which way one person
+              # pointed one mesh in Blockbench, and no amount of tuning expresses it - a rig authored
+              # backwards simply walks backwards until the file says so.
+              facing: 180
+
+              # Which way the knees fold: 1 or -1, depending on which way the modeller pointed the leg
+              # bones' local axes. There are only two possible answers, so the key clamps to the sign of
+              # whatever it is given rather than refusing it. Elbows are not configurable - a knee and
+              # an elbow fold in opposite directions in every vertebrate, so the elbow is the negation
+              # of this and a second key could only ever be set to disagree.
+              knee-bend: -1
+
+              # Whether the model walks on four legs. Worth stating even though the convention guesses
+              # it, because the guess is drawn from bone names and a biped whose legs are called
+              # `left_leg` and `right_leg` looks exactly like the front half of a quadruped.
+              quadruped: false
+
+              # Which bone fills each limb slot. A banner has no limbs, so this one states none - but
+              # note what stating ANY role does: the file then owns the WHOLE table and no role is
+              # filled by convention. All or nothing, because a half-and-half table is the one that
+              # cannot be predicted from the file in front of you - the convention would bind a bone
+              # this block gave to another role, and two roles on one bone is a refusal rather than a
+              # blend (locomotion writes absolute rotations, so one would erase the other).
+              #
+              # The 14 roles: torso, head, then thigh/shin/foot and upper_arm/forearm/hand per side.
+              # Only the upper segment of a limb is load-bearing. Bind a thigh alone and the leg swings
+              # as one piece; add a shin and the leg is solved with inverse kinematics instead; a foot
+              # or a hand is independent of the middle segment, since plenty of rigs model a thigh and a
+              # boot and nothing between. A segment with nothing above it is dropped with a warning.
+              #
+              # roles:
+              #   torso: body
+              #   head: head
+              #   left_thigh: left_leg
+              #   left_shin: left_leg_joint
+              #   left_foot: left_foot
+              #   right_thigh: right_leg
+              #   right_shin: right_leg_joint
+              #   right_foot: right_foot
+              #   left_upper_arm: left_arm
+              #   left_forearm: left_forearm
+              #   left_hand: left_hand
+              #   right_upper_arm: right_arm
+              #   right_forearm: right_forearm
+              #   right_hand: right_hand
+
+              # The real lengths of the leg's two segments, in blocks. Only a kneed leg - one with a
+              # shin role - reads them, and only to place the ankle; a foot adds no length to the reach.
+              # Omit them and the binding layer measures the pair off the live model instead, which is
+              # what every rig did before this key existed.
+              #
+              # Stated lengths WIN over that measurement: the rigger built the asset and is stating a
+              # fact about it, while the measurement is a pivot-to-pivot distance between two bones
+              # somebody has to have identified correctly first. They are also the one value in this
+              # section that is not clamped here, because the legal range is the operator's figure about
+              # the scale their models are authored at and this file is portable. A pair outside that
+              # range therefore throws when the gait is attached, naming the range and the value, rather
+              # than quietly reverting to the measurement - a wrong length produces a plausible-looking
+              # wrong walk, which is the kind of mistake worth being loud about.
+              #
+              # segments:
+              #   thigh: 0.75
+              #   shin: 0.65
 
             bones:
               # Every key under `bones` is a bone name in the model. Names are matched case-insensitively

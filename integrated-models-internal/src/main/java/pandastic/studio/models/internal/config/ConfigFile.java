@@ -53,7 +53,13 @@ public enum ConfigFile {
     COMMAND("command.yml"),
 
     /** How a player's keys and clicks are observed, judged and reported. */
-    INPUT("input.yml");
+    INPUT("input.yml"),
+
+    /** How much of a fight one boss may be, and what this plugin may spend running it. */
+    BOSS("boss.yml"),
+
+    /** What a hand-authored pose animation may ask for, and what it inherits when it asks for nothing. */
+    ANIMATION("animation.yml");
 
     private final @NotNull String fileName;
 

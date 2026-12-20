@@ -42,10 +42,10 @@ import pandastic.studio.core.service.api.config.Configurable;
  * half of a negotiation: a {@link pandastic.studio.models.api.vehicle.VehicleProfile} declares what it
  * wants and these say what it may have, with a refusal naming the component and the bound.
  *
- * <h2>Two of them are statements about other files</h2>
- * {@link #maxSpeedBlocksPerTick()} and {@link #maxBoostMultiplier()} multiply together into the fastest
- * per-tick displacement this server permits, and that figure has to clear two thresholds that live
- * elsewhere:
+ * <h2>Three of them are statements about other files</h2>
+ * {@link #maxSpeedBlocksPerTick()}, {@link #maxBoostMultiplier()} and
+ * {@link #heatMaxSpeedMultiplier()} multiply together into the fastest per-tick displacement this server
+ * permits, and that figure has to clear two thresholds that live elsewhere:
  * <ul>
  *   <li>{@code maxStepBlocks} in {@code simulation.yml}, which is where the pose pipeline decides a
  *       position delta was a teleport rather than movement. Above it, the gait of a vehicle at full speed
@@ -55,6 +55,20 @@ import pandastic.studio.core.service.api.config.Configurable;
  * </ul>
  * Both are checked by {@link ConfigMapper} and both name the other key, because the fix might be in
  * either.
+ *
+ * <p>There is a fourth statement of that shape and it is the flight half's only one:
+ * {@link #flightMaxStallSinkBlocksPerTick()} is added to that same product and checked against
+ * {@link #maxLocalStepBlocks()}, because a sink is the one flight term that displaces a vehicle on top of
+ * what its own speeds describe. Everything else a flying step does is a <em>projection</em> of the
+ * airspeed, which the existing products already bound. See that key.
+ *
+ * <h2>And the flight keys are ceilings with no defaults, which is a fourth group of its own</h2>
+ * The four {@code flight.max*} keys are the server's statement about how briskly anything on it may be
+ * flown. There is deliberately no {@code flight.<kind>*} half: flight is a <em>regime</em> and not a set of
+ * coefficients, so a server-wide default would have to decide <em>whether</em> a vehicle flies rather than
+ * how briskly — which would make every {@code FLYER} on the server an aeroplane at once, including a
+ * decorative balloon somebody else shipped. That is the drift's and the launch's own argument for a feature
+ * nothing inherits, and it is why {@code ModelRuntime} says both halves of it at start-up.
  *
  * <h2>Not to be confused with its namesake</h2>
  * {@link pandastic.studio.models.internal.vehicle.VehicleSettings} is a different type with the same
@@ -128,6 +142,216 @@ public interface VehicleSettings {
     @ConfigValue(comment = "Largest multiple of top speed the sprint key may unlock. 1 means the boost key does nothing. This times maxSpeedBlocksPerTick is the fastest per-tick step the server will see, which is what the cross-file checks are about.")
     default float maxBoostMultiplier() {
         return 2.5F;
+    }
+
+    /**
+     * Largest multiple of its own turn rate a profile may rotate at while drifting.
+     *
+     * <h2>Why a ratio needs its own ceiling when the absolute rate is already bounded</h2>
+     * Because they are different questions and only one of them is already answered.
+     * {@link #maxTurnRateDegreesPerTick()} is about the renderer: past a few degrees per emission the
+     * model is permanently mid-interpolation and the visual lags the hitbox, and
+     * {@code VehicleProfile.requireWithin} checks the drift <em>product</em> against it so a drift cannot
+     * escape that. This key is about the <em>feel</em>, which is a thing only the operator can judge: a
+     * drift that more than doubles a vehicle's own cornering stops reading as a tighter line and starts
+     * reading as a pivot on a point, whatever the absolute figures are.
+     *
+     * <p>It is also how a server forbids drifting, and it is worth being exact about what that costs,
+     * because "off switch" is the wrong picture. At one — the neutral multiplier — a profile that asks to
+     * turn faster in a drift is <strong>refused by name</strong>, and a refused profile is a refused
+     * <em>vehicle</em>: the consumer's own factory sees the exception and does not spawn it, so an
+     * operator who sets this to one in order to stop sleds drifting stops sleds. That is deliberate — the
+     * alternative is silently handing a consumer a vehicle whose configured drift does nothing, which is
+     * the shape of failure this project refuses everywhere else — but the response to it is for the
+     * consumer to publish a non-drifting profile, not for this layer to fabricate one.
+     *
+     * @return the drift turn ceiling, as a multiplier
+     */
+    @ConfigValue(comment = "Largest multiple of its own turn rate a vehicle profile may rotate at while drifting. Above about 2 a drift stops reading as a tighter line and starts reading as a pivot on a point. 1 is the neutral multiplier and forbids drifting on this server - note what that means: a profile asking for more is REFUSED BY NAME, and a plugin whose vehicle is refused does not spawn it at all rather than spawning one that cannot drift. The ABSOLUTE rate a drift reaches is bounded separately: turnRateDegreesPerTick times this is checked against maxTurnRateDegreesPerTick, and the refusal names the product.")
+    default float maxDriftTurnMultiplier() {
+        return 2.0F;
+    }
+
+    /**
+     * Least of its own turn rate a vehicle must keep at its top speed.
+     *
+     * <h2>A floor, and the only one outside the terrain group</h2>
+     * The shape {@link #terrainMinAngleBlendPerTick()} has, and for the same kind of reason: what an
+     * operator is protecting against is not a vehicle that asks for too much but one that asks for too
+     * little. A profile may declare that it loses steering as it speeds up — which is how a braked
+     * vehicle comes to corner more tightly than a flat-out one as a code term rather than only as the
+     * geometry of a radius — and below some share of its own rate it can no longer avoid an obstacle in a
+     * world the operator built. That is a statement about the world and not about the vehicle.
+     *
+     * <p>Flat rather than under {@code heat.*}, because speed-sensitive steering is a <em>handling</em>
+     * property: a rail trolley or a horse-drawn cart with no furnace at all must be able to declare it,
+     * and putting it beside the motor's ceilings would imply otherwise.
+     *
+     * <p>One is the identity and forbids the feature: every vehicle before 2.1.0 steered the same at
+     * every speed. Note that a profile declaring <em>zero</em> is refused whatever this says, by the api
+     * and for a different reason — a zero rate in force makes the model's lean a zero over zero, which is
+     * a NaN roll rather than a vehicle that cannot steer. Two checks, two reasons.
+     *
+     * @return the authority floor, as a fraction of the profile's own turn rate
+     */
+    @ConfigValue(comment = "The least of its own turn rate a vehicle must keep at its top speed, so a profile cannot make itself unsteerable. At a quarter, a vehicle turning 3.5 degrees a tick still manages 0.875 at full speed, which is a vehicle that can change lanes but not corner. 1 is speed-blind steering, which is how every vehicle behaved before 2.1.0. A profile asking for 0 is refused whatever this says: a zero turn rate makes the model's lean a zero over zero.")
+    default float minTurnAuthorityAtTopSpeed() {
+        return 0.25F;
+    }
+
+    // =============================================================================================
+    // Heat: how much a full furnace may multiply. Two ceilings, and deliberately only two.
+    //
+    // A motor response carries eleven terms and only these two can cost the server anything. The
+    // heat itself is a fraction clamped into [0, 1] by the api, so no rate however absurd can
+    // teleport a vehicle, produce a NaN or cost one extra packet — an absurd rate only means the
+    // gauge saturates in a tick, which is a legal if silly thing for a file to say. A boost impulse
+    // is clamped by the same unit range, so every value above one is identical to one. A boost
+    // duration and a cooldown are a balance statement about ONE vehicle, exactly as the drift's own
+    // minimum speed is, and got no engine key for the same reason.
+    //
+    // So there is no heat.maxChangePerTick, no heat.minBoostCooldownTicks and no
+    // heat.maxBoostHeatImpulse, each refused with a proof rather than left out. What is here is the
+    // two ratios that multiply a figure this server is already strict about.
+    // =============================================================================================
+
+    /**
+     * Most a vehicle's top speed may be multiplied by a full furnace.
+     *
+     * <h2>Why the default is 1.15 and not something rounder</h2>
+     * Because it is the binding constraint of the shipped configuration rather than a taste. The product
+     * {@code maxSpeedBlocksPerTick × maxBoostMultiplier × this} is the fastest single step this server
+     * will ever see and is checked against {@link #maxLocalStepBlocks()} here and against
+     * {@code maxStepBlocks} in {@code simulation.yml}. That second threshold ships at 1.5 and the
+     * existing two factors already consume exactly 1.25, which leaves a hard ceiling of
+     * {@code 1.5 / 1.25 = 1.2}: one part in a thousand above it — 1.201 — and the shipped default
+     * configuration <strong>refuses itself</strong>, which means the plugin does not start.
+     *
+     * <p>1.2 itself is admitted, and only by a float accident worth writing down rather than relying on:
+     * {@code 1.25f * 1.2f} lands exactly half way between 1.5 and the next float up, so round-to-even
+     * returns 1.5 and the {@code >} check is false. A single bit the other way and the default
+     * configuration would be refused. 1.15 therefore sits under the ceiling with real headroom instead,
+     * which is the whole reason it is not a rounder number.
+     *
+     * <p>Which also means the headline feel of a motor comes from its <em>torque</em> rather than its top
+     * speed, and that is forced by the pose pipeline's own teleport threshold rather than chosen.
+     *
+     * @return the heat speed ceiling, as a multiplier
+     */
+    @ConfigValue(fieldName = "heat.maxSpeedMultiplier",
+            comment = "The most a vehicle's top speed may be multiplied by a full furnace. Checked as a PRODUCT with maxSpeedBlocksPerTick and maxBoostMultiplier against maxLocalStepBlocks here and maxStepBlocks in simulation.yml, because a hot boosted vehicle is the fastest single step this server will ever see. Raising this means raising one of those too, and the refusal will say which. 1 is the neutral multiplier and means heat buys no speed at all - which is not an off switch for the motor: the furnace still heats, cools and shows on a gauge, it just does not make the vehicle faster.")
+    default float heatMaxSpeedMultiplier() {
+        return 1.15F;
+    }
+
+    /**
+     * Most a vehicle's acceleration may be multiplied by a full furnace.
+     *
+     * <p>Generous where the speed ceiling is tight, and the asymmetry is the point. Torque has no
+     * teleport hazard: it only changes how fast the speed reaches a target the rails already bound, so
+     * the only thing a large value costs is the vehicle feeling like a switch rather than a machine.
+     * Three times a sled's shipped rate still needs about eight ticks to reach top speed, so it stays an
+     * acceleration. The real bound is the product against
+     * {@link #maxAccelerationBlocksPerTickSquared()}, which the api checks by name.
+     *
+     * @return the heat torque ceiling, as a multiplier
+     */
+    @ConfigValue(fieldName = "heat.maxTorqueMultiplier",
+            comment = "The most a vehicle's acceleration may be multiplied by a full furnace. Checked as a product against maxAccelerationBlocksPerTickSquared. Unlike the speed ceiling this costs the server nothing, because the top speed is bounded separately - it only changes how quickly a vehicle gets there. 1 is the neutral multiplier.")
+    default float heatMaxTorqueMultiplier() {
+        return 3.0F;
+    }
+
+    // =============================================================================================
+    // The rider HUD: four keys, all about cost rather than behaviour.
+    //
+    // What a vehicle's HUD SAYS belongs to the plugin that shipped the vehicle, for the reason its
+    // messages do: a sled's HUD and a hot-air balloon's say different things and only the consumer
+    // knows how many kinds exist. What is here is the operator's half, which is a packet per rider
+    // per send and the one part of it the server pays for — the same split the terrain.sample* keys
+    // make, and the same argument view.yml exists for.
+    // =============================================================================================
+
+    /**
+     * Whether vehicles may show their rider HUD at all.
+     *
+     * <h2>Why an on switch exists for a feature a consumer has to opt into anyway</h2>
+     * Because the action bar is a <strong>single-slot shared client resource with no ownership in the
+     * protocol</strong>. The packet carries one component and nothing else — no duration, no priority, no
+     * sender — so a plugin sending its own action bar and a vehicle HUD cannot cooperate: the last send
+     * wins, four or five times a second. An operator running three vehicle plugins and a scoreboard
+     * plugin cannot reach any of their files, and this is the one lever they have.
+     *
+     * <p>True preserves today's behaviour, which is that no vehicle has a HUD unless its consumer shipped
+     * a template.
+     *
+     * @return whether a rider HUD may be sent
+     */
+    @ConfigValue(fieldName = "hud.enabled",
+            comment = "Whether vehicles may show their rider HUD at all. The action bar is one shared slot with no priority in the protocol: a plugin sending its own will fight a vehicle HUD and the last send wins. Off silences every vehicle on the server in one edit.")
+    default boolean hudEnabled() {
+        return true;
+    }
+
+    /**
+     * Most often a vehicle may re-send its rider HUD, in sends per second.
+     *
+     * <p>A <strong>clamp</strong> and not a refusal, which is the shape {@link #maxStepTicks()} has: the
+     * rate is a cost the server pays rather than behaviour a consumer described, so a consumer asking for
+     * more gets this instead of an exception. The figure is five because the packet is a styled component
+     * of a few hundred bytes per rider per send and five of them a second is already at the edge of what a
+     * player reads.
+     *
+     * <p>The old derivation for it was that nothing on the line <em>could</em> change faster — "a ten-cell
+     * heat bar at a sled's shipped rate moves one cell every twenty-five ticks". That stopped being true
+     * when the shipped sled's cooling became a share of the current heat rather than of full scale: on the
+     * brakes at the top of the gauge the bar now moves about 5.4 cells per 200&nbsp;ms send. So the bar
+     * genuinely can outrun this rate, and the ceiling is a <em>cost</em> judgement rather than a
+     * perceptual one. The value is unchanged; only the reason for it is.
+     *
+     * @return the HUD send ceiling, in sends per second
+     */
+    @ConfigValue(fieldName = "hud.maxSendsPerSecond",
+            comment = "The most often a vehicle may re-send its rider HUD. A consumer asking for more is clamped to this rather than refused, because an action bar is a packet per rider per send and the rate is a cost the server pays, not behaviour. There is no duration in the action bar packet, so a HUD only exists while it is being re-sent. Five a second is a bandwidth judgement rather than a perceptual one: a ten-cell heat bar on the brakes at the top of the gauge moves about five cells between two sends at four a second, so the bar can genuinely outrun this.")
+    default float hudMaxSendsPerSecond() {
+        return 5.0F;
+    }
+
+    /**
+     * Widest an assembled HUD line may be, measured as plain text with the formatting removed.
+     *
+     * <p>It exists because a HUD line is assembled from contributions third-party plugins register, and
+     * without a ceiling one of them can make every rider on the server receive a large packet several
+     * times a second with nothing pointing at them. An action bar fits roughly sixty to eighty characters
+     * before the screen edge clips it at the default GUI scale, so the default is generous headroom for an
+     * operator's own template while still refusing a line that would be a kilobyte.
+     *
+     * <p>The contribution that crosses it is dropped for that send and named in the log; the rest of the
+     * line is still sent. Dropping one element points at one plugin, where a truncated line points at
+     * nothing.
+     *
+     * @return the line ceiling, in rendered characters
+     */
+    @ConfigValue(fieldName = "hud.maxLineWidth",
+            comment = "The widest an assembled HUD line may be, measured as plain text with the formatting removed. An element whose contribution would cross it is dropped for that send and named in the log; the rest of the line is still sent, because dropping one element points at one plugin where a truncated line points at nothing.")
+    default int hudMaxLineWidth() {
+        return 120;
+    }
+
+    /**
+     * Most HUD elements plugins may register in total.
+     *
+     * <p>An input-sanity ceiling on a server-wide registry a third plugin writes to, which is the role
+     * {@code maxBindings} plays in {@code input.yml}. Each element is one call for every rider on every
+     * refresh, so an unbounded registry is an unbounded hot path. The default is far more than one action
+     * bar line can legibly show, so it bounds the cost without bounding the use.
+     *
+     * @return the element ceiling, across every plugin
+     */
+    @ConfigValue(fieldName = "hud.maxElements",
+            comment = "The most HUD elements plugins may register in total. Each one is a call for every rider on every refresh, so this bounds what a misbehaving plugin can cost. Far more than a single action bar line can legibly show.")
+    default int hudMaxElements() {
+        return 16;
     }
 
     // =============================================================================================
@@ -350,7 +574,48 @@ public interface VehicleSettings {
     }
 
     /**
-     * Whether a vehicle no viewer can see reads any blocks at all.
+     * Most columns ahead of itself one reading may walk.
+     *
+     * <p>The only key in this group about the cost of a <em>single</em> reading rather than about how
+     * often one is taken, and the one that decides whether a vehicle can climb a step at speed at all.
+     * How far ahead a probe needs to look is arithmetic rather than taste: a vehicle moving at {@code v}
+     * blocks a tick covers {@code v × (stepDurationTicks + sampleMinIntervalTicks)} blocks between the
+     * last reading that could not see a step and having finished rising over it. At the shipped ground
+     * defaults — a block of climb over three ticks, read at most every two — a vehicle doing half a block
+     * a tick needs two and a half blocks of look-ahead, and one column was never going to be enough: it
+     * met the face of the step with most of its rise still to come, stopped dead, and only got up the
+     * block on whichever later step the rise happened to clear the top.
+     *
+     * <p>Four columns is the default because that is what the rest of this file's own ceilings imply:
+     * {@link #maxSpeedBlocksPerTick()} is half a block a tick, {@link #defaultGroundStepDurationTicks()}
+     * is three and {@link #terrainSampleMinIntervalTicks()} is two, which needs three and a half blocks
+     * of look-ahead. A test pins that pairing, so the shipped file cannot quietly ship the defect back.
+     *
+     * <p>It deliberately does <strong>not</strong> cover {@link #maxBoostMultiplier()}, and it is not
+     * cross-checked against the speed ceiling either. A boosted vehicle at two and a half times that
+     * speed would want nine columns, and paying for nine on every reading so that the rare boosted step
+     * up is spread over its whole window is the wrong trade — a clamped run costs a <em>quicker</em> rise
+     * and not a collision, because the solver shortens the climb to the ticks the clearance actually
+     * leaves. So a run shorter than the arithmetic wants is a legitimate choice rather than a mistake,
+     * which is why it is a clamp here and not a refusal in {@link ConfigMapper}.
+     *
+     * <p>Each column past the nearest costs about two block reads rather than a whole column scan,
+     * because only the nearest is scanned downward — a far column is asked the one question "are you
+     * higher than me". And the run shrinks with the speed, so a parked or crawling vehicle still reads
+     * exactly one column and the saving the deadband makes is not spent here.
+     *
+     * <p>Lowering it to one restores the old reading exactly, including the old defect.
+     *
+     * @return the column ceiling, per reading
+     */
+    @ConfigValue(fieldName = "terrain.maxProbeColumnsAhead",
+            comment = "Most columns ahead of itself one reading of the ground may walk. The only key here about the cost of a single reading rather than how often one is taken, and the one that decides whether a vehicle can climb a step at speed: the look-ahead a climb needs is speed times (stepDurationTicks + sampleMinIntervalTicks), which at this file's own ceilings is three and a half blocks. It does not cover the boost, on purpose - a clamped run buys a quicker rise, not a collision. One column restores the old behaviour, in which a vehicle met the face of the step it was climbing. Each column past the nearest costs about two block reads, not a whole scan, and the run shrinks with the speed: a parked vehicle still reads one column.")
+    default int terrainMaxProbeColumnsAhead() {
+        return 4;
+    }
+
+    /**
+     * Whether a vehicle no viewer can see — and nobody is riding — reads any blocks at all.
      *
      * <p>The largest saving here and the only one with a cost worth stating. What the terrain reaction
      * produces is a lean, a pitch and a step up on a <em>model</em>, so for a vehicle whose model no
@@ -364,10 +629,17 @@ public interface VehicleSettings {
      * that drives on rather than one that is stuck. Switch it off for a server whose vehicles drive
      * themselves across terrain nobody is watching.
      *
-     * @return whether to read the ground only for a vehicle somebody can see
+     * <p>A <strong>ridden</strong> vehicle is exempt since 2.1.0, and the exemption is not configurable:
+     * a rider sits on the model, inside every configured near radius, so "nobody can see it" is never
+     * true of a ridden vehicle as a fact — only as a bookkeeping failure in the per-player viewer index,
+     * which is exactly what it was on the live server where ridden sleds stopped climbing, stably per
+     * player, until any correctly-indexed player walked into view range. The exemption is read off the
+     * seats in {@code VehicleImpl.sampleTerrain}.
+     *
+     * @return whether to read the ground only for a vehicle somebody can see or somebody rides
      */
     @ConfigValue(fieldName = "terrain.sampleOnlyWhenSeen",
-            comment = "Whether a vehicle whose model no viewer holds reads any blocks at all. The biggest saving: what the terrain reaction produces is a lean, a pitch and a step up on a model, so an unseen vehicle's right cost is zero. The price is that an unseen vehicle does not climb - it stops at a kerb - and repairs itself the first step somebody can see it. Switch it off for vehicles that drive themselves across terrain nobody is watching.")
+            comment = "Whether a vehicle whose model no viewer holds reads any blocks at all. The biggest saving: what the terrain reaction produces is a lean, a pitch and a step up on a model, so an unseen vehicle's right cost is zero. The price is that an unseen vehicle does not climb - it stops at a kerb - and repairs itself the first step somebody can see it. A ridden vehicle always reads: a rider is a viewer by construction, so this gate never applies to a vehicle somebody is aboard. Switch it off for vehicles that drive themselves across terrain nobody is watching.")
     default boolean terrainSampleOnlyWhenSeen() {
         return true;
     }
@@ -392,6 +664,11 @@ public interface VehicleSettings {
     // do: a vehicle that inherits one is then validated against those ceilings, so an operator who
     // narrowed a ceiling past its own default has broken every vehicle of that kind on the server.
     // ConfigMapper checks each pair and names the default, because a narrowed ceiling was deliberate.
+    //
+    // There is a fifteenth, terrain.groundLaunchEfficiency, and it is declared at the BOTTOM of this
+    // file rather than here. Not a judgement about where it belongs: declaration order is the order
+    // the generated save() writes an operator's file in, so a key appended after everything else is
+    // the only kind that cannot reshuffle the file it arrives in. See the note beside it.
     // =============================================================================================
 
     /**
@@ -981,5 +1258,185 @@ public interface VehicleSettings {
     @ConfigValue(comment = "Spaces between two columns of the seat chart, on top of the widest cell in the left one. Columns are aligned from each cell's rendered width, so re-colouring a label needs no re-counting.")
     default int seatChartColumnGap() {
         return 2;
+    }
+
+    /**
+     * Whether right-clicking a vehicle seats the player who clicked it.
+     *
+     * <p>On, because it is what a player tries first and because a consumer cannot provide it: the
+     * root entity is withheld from them, so they have no way to turn a clicked entity into a
+     * vehicle. See {@code VehicleBoardingListener}.
+     *
+     * <p>Off leaves the vehicle reachable only through whatever the consumer wrote — a command, a
+     * menu, a region trigger — which is what a server wants when boarding is supposed to cost
+     * something or happen somewhere specific.
+     *
+     * @return whether a right-click boards
+     */
+    @ConfigValue(comment = "Whether right-clicking a vehicle seats the player who clicked it, in the lowest free seat - so the first to click drives. On, because it is what a player tries first and because a consumer cannot add it themselves: the api withholds a vehicle's root entity, so nothing outside this plugin can turn a clicked entity into a vehicle. Turn it off to make boarding happen only through whatever the consumer wrote, such as a command or a menu. The vehicle's own messages say which seat was taken or that it is full; this switch does not change what is said, only whether a click is one of the ways in.")
+    default boolean boardOnRightClick() {
+        return true;
+    }
+
+    // =============================================================================================
+    // The launch: what happens when a surface a vehicle was climbing runs out.
+    //
+    // DECLARED LAST ON PURPOSE, and this is the one ordering rule in this file. The generated
+    // loadOrCreate() is "if (file.exists()) load(); else save();" and the generated save() writes
+    // every declared key in declaration order - so a key inserted in the middle would rewrite an
+    // operator's file with the sections reshuffled around it, while a key appended only ever arrives
+    // at the end of the section it names. New keys are appended here, never inserted above.
+    //
+    // Two keys rather than five. The launch is gated on VehicleKind.followsSlope(), which is GROUND
+    // alone, and a non-ground kind's measured grade is zero regardless - so a flyerLaunchEfficiency
+    // would be a key nothing reads, which is the same reason terrain.groundStepHeightBlocks has no
+    // flyer twin. And there is no run-up ceiling, which is a proof rather than an omission: the grade
+    // blend is in (0, 1] by construction, bounds nothing the server pays for, and the ground default
+    // takes terrain.groundAngleBlendPerTick as a pass-through - a configured value, not a literal.
+    // =============================================================================================
+
+    /**
+     * The most of its own speed any vehicle on this server may redirect upward when a ramp runs out.
+     *
+     * <p>One is the <em>physical maximum of the term</em> rather than a chosen ceiling, which is why that
+     * is the default: the launch is the vehicle's own speed turned through the ramp's angle, so it cannot
+     * add energy, and the steepest grade a block grid expresses — a block of rise over a block of run —
+     * turns 71% of the speed upward and no more. The api refuses anything above one by name.
+     *
+     * <p>Zero forbids jumping on this server, and the comment says what that costs rather than calling it
+     * an off switch: a profile asking for more is <strong>refused by name</strong>, and a plugin whose
+     * vehicle is refused does not spawn it at all. The way to switch the feature off for the vehicles that
+     * inherit this server's defaults is {@link #defaultGroundLaunchEfficiency()}, which already ships at
+     * zero.
+     *
+     * @return the launch ceiling, as a share of the vehicle's own speed
+     */
+    @ConfigValue(fieldName = "terrain.maxLaunchEfficiency",
+            comment = "The most of its own speed any vehicle on this server may redirect upward when a ramp runs out. One is the physical maximum of the term: it cannot add energy, only turn the speed the vehicle already had, and a forty-five degree ramp - the steepest the block grid expresses - turns 71% of it upward. Zero forbids jumping on this server, and note what that means: a profile asking for more is refused by name, and a plugin whose vehicle is refused does not spawn it at all. To switch jumping off for the vehicles that inherit this server's defaults, use terrain.groundLaunchEfficiency instead, which already ships at zero.")
+    default float terrainMaxLaunchEfficiency() {
+        return 1F;
+    }
+
+    /**
+     * What a ground vehicle whose own plugin declares no terrain response inherits for its launch.
+     *
+     * <p>Zero is the identity: no vehicle jumps until somebody asks for it. That is the drift's own
+     * argument rather than timidity — a jump changes how a vehicle traverses the world, and a hay cart
+     * that launches off a ramp is a surprise its plugin did not ask for. An operator who wants to try the
+     * feature on any terrain-default ground vehicle sets this one key.
+     *
+     * <p>{@code GROUND} alone has a key, because {@code GROUND} alone has a surface to leave — the same
+     * reason {@link #defaultGroundSlopePitchDegrees()} and {@link #defaultGroundStepHeightBlocks()} are
+     * its alone.
+     *
+     * @return the inherited launch efficiency, as a share of the vehicle's own speed
+     */
+    @ConfigValue(fieldName = "terrain.groundLaunchEfficiency",
+            comment = "What a ground vehicle whose own plugin declares no terrain response inherits: the share of its own speed it redirects upward when the ramp it was climbing runs out. Zero is the identity - no vehicle jumps until somebody asks for it - because a jump changes how a vehicle traverses the world and a hay cart that launches off a ramp is a surprise its plugin did not ask for. Set it to 1.0 to try jumping on every terrain-default ground vehicle at once. GROUND alone has a key, because GROUND alone has a surface to leave, which is the same reason groundSlopePitchDegrees and groundStepHeightBlocks are its alone. The run-up a vehicle needs comes from terrain.groundAngleBlendPerTick, because a vehicle's own plugin is the only thing that can know it.")
+    default float defaultGroundLaunchEfficiency() {
+        return 0F;
+    }
+
+    // =============================================================================================
+    // Flight: how briskly anything on this server may be flown.
+    //
+    // APPENDED, NEVER INSERTED, for the reason the launch section above states: the generated save()
+    // writes every declared key in declaration order, so a key inserted in the middle rewrites an
+    // operator's file with the sections reshuffled around it. New keys go at the end of the file.
+    //
+    // FOUR CEILINGS AND NO DEFAULTS, which is the one thing that makes this section different from
+    // every other in this file. There is no terrain.<kind>* equivalent - no flightPitchRate a profile
+    // inherits - and that is a proof rather than an omission: flight is a REGIME and not a set of
+    // coefficients, so a server-wide default would have to decide WHETHER a vehicle flies rather than
+    // how briskly, and that is the one decision VehicleProfile.flies() answers by reference against
+    // FlightResponse.NONE. A per-kind default would make every FLYER on the server an aeroplane at
+    // once, including a decorative hot-air balloon somebody else shipped - which is the drift's and the
+    // launch's own argument for shipping their features off.
+    //
+    // The only operator lever is therefore these ceilings, and a ceiling of zero refuses a flying
+    // profile BY NAME - the plugin that asked does not spawn that vehicle at all. Nothing inherits
+    // them, and ModelRuntime says both halves at start-up for exactly the reason it says both halves
+    // of what a vehicle may jump.
+    // =============================================================================================
+
+    /**
+     * Fastest any aircraft on this server may move its nose, in degrees per tick.
+     *
+     * <p>Six is a quarter turn in fifteen ticks, which is brisk for an aeroplane and well inside what the
+     * wire and the client's own interpolation can carry. The ceiling exists for
+     * {@link #maxTurnRateDegreesPerTick()}'s reason on the other axis: above roughly a quarter turn a tick
+     * the model's interpolation cannot keep up and the visual lags the hitbox, and a pilot sees a nose that
+     * teleports rather than one that moves.
+     *
+     * <p>It is also what makes {@code FlightSolver}'s wrap at ±180° lossless: an attitude travels as one
+     * byte, so the client takes the shortest path between two of them, and that is the right path only
+     * while no single emission carries more than half a turn. At six degrees a tick an emission interval
+     * carries twelve, which is a fifteenth of the bound.
+     *
+     * @return the pitch ceiling, in degrees per tick
+     */
+    @ConfigValue(fieldName = "flight.maxPitchRateDegreesPerTick",
+            comment = "Fastest any aircraft on this server may move its nose, in degrees per tick. Six is a quarter turn in fifteen ticks, which is brisk for an aeroplane. The ceiling is maxTurnRateDegreesPerTick's own argument on the other axis: above roughly a quarter turn a tick the model's own interpolation cannot keep up and the visual lags the hitbox. It is also what keeps the solver's wrap at plus or minus 180 degrees lossless - an attitude travels as one byte and the client takes the shortest path between two of them, which is the right path only while no single pose emission carries more than half a turn. Zero refuses every flying profile BY NAME, which means the plugin that asked does not spawn that vehicle at all; nothing inherits this, because flight is a regime a plugin opts into rather than a coefficient a kind defaults to.")
+    default float flightMaxPitchRateDegreesPerTick() {
+        return 6.0F;
+    }
+
+    /**
+     * Fastest any aircraft on this server may roll, in degrees per tick.
+     *
+     * <p>Eight rather than the pitch's six, and the asymmetry is the point rather than a rounding: an
+     * airframe that rolls faster than it pitches is an ordinary one, because a roll is how an aeroplane
+     * <em>starts</em> a turn and a pilot notices the delay on that axis most. It is a separate key for
+     * exactly that reason — one shared ceiling would make the rate an operator cares about hostage to the
+     * one they do not.
+     *
+     * @return the roll ceiling, in degrees per tick
+     */
+    @ConfigValue(fieldName = "flight.maxRollRateDegreesPerTick",
+            comment = "Fastest any aircraft on this server may roll, in degrees per tick. Eight rather than the pitch's six, and the asymmetry is deliberate: an airframe that rolls faster than it pitches is an ordinary one, because a roll is how an aeroplane starts a turn and a pilot notices delay on that axis most. A separate key for that reason - one shared ceiling would make the rate an operator cares about hostage to the one they do not. The same interpolation argument as flight.maxPitchRateDegreesPerTick bounds it from above.")
+    default float flightMaxRollRateDegreesPerTick() {
+        return 8.0F;
+    }
+
+    /**
+     * Most speed a vertical dive may buy any aircraft, in blocks per tick squared.
+     *
+     * <p>An acceleration, so what it costs the server is what
+     * {@link #maxAccelerationBlocksPerTickSquared()} costs — and a separate key because this one is reached
+     * <em>without the rider asking for anything</em>: a pilot who lets go of the stick in a dive still gets
+     * it. A twentieth of a block per tick squared takes about twenty ticks of vertical dive to add a block
+     * a second, which is a dive that reads as one rather than as a fall.
+     *
+     * @return the coupling ceiling, in blocks per tick squared
+     */
+    @ConfigValue(fieldName = "flight.maxSpeedCouplingBlocksPerTickSquared",
+            comment = "Most speed a vertical dive may buy any aircraft, in blocks per tick squared. It is an acceleration, so what it costs the server is exactly what maxAccelerationBlocksPerTickSquared costs - and it is a separate key because this one is reached WITHOUT the rider asking for anything: a pilot who lets go of the stick in a dive still gets it. A twentieth takes about twenty ticks of vertical dive to add a block a second, which reads as a dive rather than as a fall. Scaled by the sine of the attitude, so a level aircraft gains nothing by arithmetic.")
+    default float flightMaxSpeedCouplingBlocksPerTickSquared() {
+        return 0.05F;
+    }
+
+    /**
+     * Fastest any aircraft on this server may sink in a stall, in blocks per tick.
+     *
+     * <p><strong>The one flight ceiling with a cross-file product</strong>, and the reason it has one is
+     * that a sink is the only flight term that adds to a step's displacement on top of the envelope the
+     * profile's own speeds already describe. Every other part of a flying step is a <em>projection</em> of
+     * the airspeed — {@code f·cos θ} across the ground and {@code −f·sin θ} upward — so the step's magnitude
+     * is the airspeed and every product this file already checks against
+     * {@link #maxLocalStepBlocks()} still bounds it. A sink is added to that, so it is checked with it:
+     * {@code maxSpeedBlocksPerTick × maxBoostMultiplier × heat.maxSpeedMultiplier} plus this figure must
+     * fit inside the local-step threshold, or a recovering aircraft pays a scheduled teleport — the path
+     * that drops the vertical outright and would stop the recovery dead.
+     *
+     * <p>One block a tick is twenty blocks a second of descent, which is a stall a pilot has to react to
+     * and not one the ground arrives from. An operator whose server flies nothing sets it to zero, which
+     * takes the term out of that product entirely.
+     *
+     * @return the sink ceiling, in blocks per tick
+     */
+    @ConfigValue(fieldName = "flight.maxStallSinkBlocksPerTick",
+            comment = "Fastest any aircraft on this server may sink in a stall, in blocks per tick. One is twenty blocks a second, which is a stall a pilot has to react to rather than one the ground arrives from. This is the ONE flight ceiling with a cross-file product, because a sink is the only flight term that adds to a step on top of the speeds the profile already declares: every other part of a flying step is a projection of the airspeed, so the step's magnitude IS the airspeed and maxLocalStepBlocks already bounds it. So maxSpeedBlocksPerTick times maxBoostMultiplier times heat.maxSpeedMultiplier, plus this figure, must fit inside maxLocalStepBlocks - otherwise a recovering aircraft pays a scheduled teleport, which is the path that drops the vertical outright and would stop the recovery dead. If nothing on this server flies, set it to 0 and the term leaves that product.")
+    default float flightMaxStallSinkBlocksPerTick() {
+        return 1.0F;
     }
 }

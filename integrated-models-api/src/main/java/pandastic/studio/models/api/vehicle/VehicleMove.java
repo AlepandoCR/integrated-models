@@ -16,15 +16,32 @@ import java.util.Objects;
  * this layer remembered.
  *
  * <h2>Vertical is the entity's business</h2>
- * {@code deltaY} is present and this layer never produces anything but zero in it. Gravity, buoyancy,
- * step-up and the collision response that makes a vehicle climb a slab are all things the server's own
- * entity physics does well and that a plugin reimplementing them does badly. So the vehicle writes
- * horizontal motion and a heading, and lets the entity fall. The component exists because the applier's
- * contract is "apply this displacement" and a displacement has three components; a two-component one
- * would have to grow a third the first time a vehicle flies.
+ * {@code deltaY} is present and the only thing this layer ever puts in it is a <em>climb's rise</em> —
+ * the terrain layer's step-up, which is a displacement spread over a few ticks so a client can
+ * interpolate across it. Gravity, buoyancy and the collision response that makes a vehicle climb a slab
+ * are all things the server's own entity physics does well and that a plugin reimplementing them does
+ * badly. So the vehicle writes horizontal motion, a heading and at most a step up, and lets the entity
+ * fall. The component exists because the applier's contract is "apply this displacement" and a
+ * displacement has three components; a two-component one would have to grow a third the first time a
+ * vehicle climbed anything.
+ *
+ * <h2>And a flight is not a candidate for it, which is structural rather than a convention</h2>
+ * A vehicle leaving a ramp is given a <strong>velocity</strong>, written into the root entity's own
+ * pending movement, which the platform then integrates with its own gravity and its own collision-aware
+ * move. It is never a component of one of these, and that is what keeps {@link MoveKind#forDelta} —
+ * which squares all three components against the local-step threshold — seeing exactly what it saw
+ * before vehicles could jump.
+ *
+ * <p>Folding a launch in here instead is the natural thing to reach for, and it is measurably wrong at
+ * the figures a real server runs: a terminal-velocity descent is 3.92 blocks a tick, which against a
+ * flat-out 1.008 of horizontal gives a resultant of 4.05 against a threshold of 4.0 — so the longest
+ * fall would be judged a teleport, and the relocation that followed drops the vertical outright and
+ * forgets the climb. The vehicle would snap, with every coefficient in it correct. A velocity is not a
+ * displacement, and the whole of why the vertical axis is safe is that the two never meet in this record.
  *
  * @param deltaX     world x displacement this step, in blocks
- * @param deltaY     world y displacement this step, in blocks
+ * @param deltaY     world y displacement this step, in blocks; a climb's rise or nothing, never a
+ *                   velocity and never a fall
  * @param deltaZ     world z displacement this step, in blocks
  * @param yawDegrees heading after the step, normalised to {@code -180..180}
  * @param next       the state to carry into the next step

@@ -1,6 +1,7 @@
 package pandastic.studio.models.internal.render;
 
 import org.junit.jupiter.api.Test;
+import pandastic.studio.models.api.rig.AnimationOwnership;
 import pandastic.studio.models.api.rig.Rig;
 
 import java.util.ArrayList;
@@ -166,7 +167,7 @@ class RigBoneResolutionTest {
     private static String failureWithLimit(RigBoneResolution resolution, int limit) {
         return assertThrows(IllegalStateException.class,
                 () -> resolution.requireBindable(
-                        new RenderSettings(RenderFixtures.EPSILON_RADIANS, limit, AnimationOwnership.RENDERER))).getMessage();
+                        new RenderSettings(RenderFixtures.EPSILON_RADIANS, limit, AnimationOwnership.RENDERER, RenderFixtures.VIEWER_CADENCE))).getMessage();
     }
 
     private static List<String> manyNames(int count) {

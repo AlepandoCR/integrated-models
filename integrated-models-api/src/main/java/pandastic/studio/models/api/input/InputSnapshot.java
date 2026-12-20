@@ -189,6 +189,78 @@ public final class InputSnapshot implements InputTrace {
     }
 
     /**
+     * The same input, read at a later instant.
+     *
+     * <p>What a <em>poller</em> is handed. A snapshot is published when the input <strong>changes</strong>
+     * and a key then stays down with nothing further arriving, so the publication instant is the instant
+     * of the last change and not the instant anybody read it. Measuring {@link #heldNanos(InputKey)}
+     * against the publication instant therefore answers "zero" for a key that has been down for ten
+     * seconds, and a {@link InputCombination#hold} evaluated against it can never become true. Restamping
+     * at the read is what makes both correct, and it is consistent with {@link InputTrace#heldNanos}'s
+     * own contract: the duration is fixed for as long as a caller holds <em>one</em> snapshot, and a new
+     * read is a new snapshot.
+     *
+     * <p>{@link #sequence()}, {@link #state()} and {@link #previous()} are carried through unchanged, so
+     * a step that compares sequence numbers to see whether anything arrived still works and the edge
+     * predicates still describe the last change rather than the last read.
+     *
+     * <h2>A momentary input keeps the duration it was published with</h2>
+     * Restamping is correct for a {@link InputKind#HELD} key, whose press instant is genuinely in the
+     * past and whose bit is still down because the client has not said otherwise. It is <em>wrong</em>
+     * for a {@link InputKind#PULSE} one, and silently so: a pulse bit lingers in the published state for
+     * its visibility window on purpose — so a step polling at twenty hertz can see a click that happened
+     * between two of its steps — and growing that bit's {@code heldNanos} from the click to the read
+     * would make {@link InputCombination#hold} on a click <em>match</em>. {@link InputKind#PULSE} states
+     * as a published guarantee that it cannot, because a hold on a momentary input is a combination
+     * nobody can satisfy and a consumer that wrote one has a bug this layer must not paper over.
+     *
+     * <p>So every action key's press instant is carried forward by the same amount the read instant
+     * moved, which leaves its duration exactly what the publication measured — zero, since a pulse is
+     * stamped by the publication that announces it. That costs one array copy, and only while a click is
+     * still inside its visibility window.
+     *
+     * <p>Answers {@code this} when no key is down or when {@code atNanos} is not later, so the common
+     * case — polling a rider who is pressing nothing — allocates nothing.
+     *
+     * @param atNanos the monotonic instant of the read
+     * @return the same input as of {@code atNanos}
+     */
+    @Contract(pure = true)
+    public @NotNull InputSnapshot observedAt(long atNanos) {
+        if (this.state.bits() == 0 || atNanos <= this.nowNanos) {
+            return this;
+        }
+        // The arrays are shared rather than cloned where nothing has to move: they are never handed out
+        // and never written after of(...) copied them, so two snapshots over one pair of arrays cannot
+        // observe each other change. A lingering pulse is the one case that needs its own copy.
+        final long[] downSince = this.state.actionBits() == 0
+                ? this.downSinceNanos
+                : withActionPressesCarriedTo(atNanos);
+        return new InputSnapshot(
+                this.state, this.previous, atNanos,
+                downSince, this.pressGapNanos, this.sequence);
+    }
+
+    /**
+     * The press instants with every down action key's moved forward by the read's own offset.
+     *
+     * <p>Which is what keeps {@link #heldNanos(InputKey)} unchanged for a momentary input across a
+     * restamp; see {@link #observedAt(long)}. Only the keys that are down are moved, because the entries
+     * for keys that are up are not read at all.
+     */
+    private long @NotNull [] withActionPressesCarriedTo(long atNanos) {
+        final long[] downSince = this.downSinceNanos.clone();
+        final long offset = atNanos - this.nowNanos;
+        int pending = this.state.actionBits();
+        while (pending != 0) {
+            final int index = Integer.numberOfTrailingZeros(pending);
+            pending &= pending - 1;
+            downSince[index] += offset;
+        }
+        return downSince;
+    }
+
+    /**
      * How many times this player's input has been published, counting from the first observation.
      *
      * <p>Not for a control decision — it is for the discipline the class note states. A step that wants
@@ -201,21 +273,13 @@ public final class InputSnapshot implements InputTrace {
         return this.sequence;
     }
 
-    /**
-     * Whether this snapshot is older than {@code maxAgeNanos} at {@code nowNanos}.
-     *
-     * <p>A disconnecting client stops sending input without releasing anything, so the last state a
-     * server saw can have forward held forever. Whatever reads this decides what to do about that; the
-     * controller's own answer is to report {@link #IDLE} past the configured staleness window.
-     *
-     * @param atNanos      the monotonic time to compare against
-     * @param maxAgeNanos  how old is too old
-     * @return whether this snapshot should no longer be trusted
-     */
-    @Contract(pure = true)
-    public boolean isStale(long atNanos, long maxAgeNanos) {
-        return atNanos - this.nowNanos > maxAgeNanos;
-    }
+    // There is deliberately no "is this snapshot too old to trust" predicate here. There was one until
+    // 2.0.0, named isStale, and it was the whole of this project's worst input bug: the age it measured
+    // was the age of the last *change*, because that is the only thing that publishes, so a player
+    // holding forward steadily aged out of their own input while holding it. A method whose only honest
+    // reading is "when did this input last change" must not be shaped like a liveness test, which is why
+    // the one remaining age comparison — how long a momentary bit stays visible to a poller — is spelled
+    // out against nowNanos() at its single call site instead.
 
     @Override
     public boolean equals(Object other) {

@@ -33,6 +33,7 @@ final class RecordingEntityAnchor implements ModelAnchor {
     private final @NotNull String name;
 
     private @Nullable Task task;
+    private @Nullable Rendering rendering;
     private long periodTicks;
     private int scheduleCount;
 
@@ -80,7 +81,9 @@ final class RecordingEntityAnchor implements ModelAnchor {
     @Override
     public @NotNull RenderBinding render(@NotNull Rig rig) {
         this.journal.record(this.name + "-render");
-        return new Rendering();
+        final Rendering opened = new Rendering();
+        this.rendering = opened;
+        return opened;
     }
 
     @Override
@@ -100,6 +103,11 @@ final class RecordingEntityAnchor implements ModelAnchor {
 
     boolean isSamplerCancelled() {
         return this.task == null || this.task.cancelled;
+    }
+
+    /** The binding this anchor last opened, or {@code null} if nothing ever bound through it. */
+    @Nullable Rendering rendering() {
+        return this.rendering;
     }
 
     /** Inner rather than static, so a cancel lands in the same journal under the same name. */
@@ -122,10 +130,24 @@ final class RecordingEntityAnchor implements ModelAnchor {
         }
     }
 
-    /** A renderer-side binding that records the two steps of its release. */
-    private final class Rendering implements RenderBinding {
+    /**
+     * A renderer-side binding that records the two steps of its release, and every boolean it is handed.
+     *
+     * <p>The booleans are {@code null} until their call arrives, which is what makes "the engine carried
+     * a {@code false} all the way to the renderer seam" assertable from a test that drove the real
+     * runtime, the real binder and the real model. A fake that stored nothing — which this was — could
+     * not distinguish a correct delegation from one that ignored its argument outright.
+     */
+    final class Rendering implements RenderBinding {
 
         private boolean closed;
+
+        private @Nullable Boolean glow;
+        private @Nullable Boolean glint;
+        private @Nullable Boolean visible;
+        private @Nullable Boolean boneGlow;
+        private @Nullable Boolean boneVisible;
+        private @Nullable String bone;
 
         @Override
         public @NotNull PoseSink sink() {
@@ -154,21 +176,58 @@ final class RecordingEntityAnchor implements ModelAnchor {
         @Override public void setRotation(float pitchDegrees, float yawDegrees) {}
         @Override public void setTint(int rgb) {}
         @Override public void clearTint() {}
-        @Override public void setGlow(boolean glow) {}
+        @Override public void setGlow(boolean glow) { this.glow = glow; }
         @Override public void setGlowColor(int rgb) {}
-        @Override public void setGlint(boolean glint) {}
+        @Override public void setGlint(boolean glint) { this.glint = glint; }
         @Override public void setBrightness(int blockLight, int skyLight) {}
         @Override public void setViewRange(float blocks) {}
-        @Override public void setVisible(boolean visible) {}
-        @Override public void setBoneVisible(@NotNull String boneName, boolean visible) {}
-        @Override public void setBoneTint(@NotNull String boneName, int rgb) {}
-        @Override public void clearBoneTint(@NotNull String boneName) {}
-        @Override public void setBoneGlow(@NotNull String boneName, boolean glow) {}
+        @Override public void setVisible(boolean visible) { this.visible = visible; }
+
+        @Override
+        public void setBoneVisible(@NotNull String boneName, boolean visible) {
+            this.bone = boneName;
+            this.boneVisible = visible;
+        }
+
+        @Override public void setBoneTint(@NotNull String boneName, int rgb) { this.bone = boneName; }
+        @Override public void clearBoneTint(@NotNull String boneName) { this.bone = boneName; }
+
+        @Override
+        public void setBoneGlow(@NotNull String boneName, boolean glow) {
+            this.bone = boneName;
+            this.boneGlow = glow;
+        }
+
         @Override public @NotNull Set<String> animationNames() { return Collections.emptySet(); }
         @Override public boolean playAnimation(@NotNull String animationName, boolean loop) { return false; }
         @Override public boolean stopAnimation(@NotNull String animationName) { return false; }
         @Override public boolean replaceAnimation(@NotNull String targetAnimation, @NotNull String newAnimation) { return false; }
         @Override public boolean hide(@NotNull Player player) { return false; }
         @Override public boolean show(@NotNull Player player) { return false; }
+
+        /** The booleans this binding was handed, {@code null} for a call that never arrived. */
+        @Nullable Boolean glow() {
+            return this.glow;
+        }
+
+        @Nullable Boolean glint() {
+            return this.glint;
+        }
+
+        @Nullable Boolean visible() {
+            return this.visible;
+        }
+
+        @Nullable Boolean boneGlow() {
+            return this.boneGlow;
+        }
+
+        @Nullable Boolean boneVisible() {
+            return this.boneVisible;
+        }
+
+        @Nullable String bone() {
+            return this.bone;
+        }
     }
 }

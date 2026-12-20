@@ -470,6 +470,45 @@ class AiPilotTest {
             return this.installed;
         }
 
+        /**
+         * Never driven, which is what this fixture is about.
+         *
+         * <p>An {@code AiPilot} is a consumer's own decision maker and the engine's intent driver is the
+         * other way of steering one mob; a fixture for the pilot therefore describes a mob nothing else
+         * is turning. Answering false is the honest reading rather than a convenience: were it true,
+         * every assertion here about what the pilot decided would be about a mob two writers were
+         * pointing at.
+         */
+        @Override
+        public boolean isIntentDriven() {
+            return false;
+        }
+
+        /**
+         * Refused, because starting it would contradict {@link #isIntentDriven()}.
+         *
+         * <p>This project rule for a fake is that it says what it does: a double that silently did
+         * nothing here would let a test pass while the thing under test had asked for the one
+         * mechanism that would fight it.
+         */
+        @Override
+        public boolean driveIntent() {
+            throw new UnsupportedOperationException(
+                    "AiPilotTest controller is never intent-driven; see isIntentDriven()");
+        }
+
+        @Override
+        public void setSensorsPaused(boolean paused) {
+            throw new AssertionError("A pilot must not hold a plan's sensors: a vehicle's rider is"
+                    + " consulted instead of its pilot, and holding a creature still is the boss layer's"
+                    + " vocabulary rather than a steering decision.");
+        }
+
+        @Override
+        public boolean areSensorsPaused() {
+            return false;
+        }
+
         @Override
         public void uninstall() {
             this.installed = false;

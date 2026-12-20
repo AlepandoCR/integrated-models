@@ -97,4 +97,26 @@ public interface InputCaptureBridge {
     default void detach(@NotNull Player player) {
         // Nothing was installed.
     }
+
+    /**
+     * Removes every handler this bridge installed, for every player.
+     *
+     * <h2>Why this exists rather than a loop over the online players</h2>
+     * Because shutdown is the one occasion with no player to loop over safely and no time to defer. A
+     * capture source's {@code stop()} runs inside the plugin's disable, immediately before the
+     * classloader closes, and a handler left in a pipeline holds our classes — which fails on the first
+     * lazy class load after that close, in a stack trace pointing nowhere near here. That is the exact
+     * hazard {@code InputCaptureSource.stop()} names, and until 2.0.0 the packet source's {@code stop()}
+     * only nulled its sink: every online player kept the handler.
+     *
+     * <p>An implementation already knows which <em>channels</em> it installed on, which is the right key
+     * anyway — a player who relogged is a different channel — so this needs no player lookup, no server
+     * and no thread rule beyond the one a pipeline mutation always has.
+     *
+     * <p>Must not throw and must be idempotent, for the reason {@link #detach(Player)} must: it is
+     * called from a shutdown path that has nothing to recover with.
+     */
+    default void detachAll() {
+        // Nothing was installed.
+    }
 }

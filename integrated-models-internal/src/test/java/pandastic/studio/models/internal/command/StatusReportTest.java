@@ -1,6 +1,7 @@
 package pandastic.studio.models.internal.command;
 
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.jetbrains.annotations.NotNull;
 import org.junit.jupiter.api.Test;
@@ -120,13 +121,174 @@ class StatusReportTest {
                 plain(StatusReport.health(StatusFixtures.healthy(), StatusFixtures.withoutGaps())));
 
         assertAll(
-                // On by default, and the culling one is the reason: a report that silently omitted it
-                // reads as "culling is working" to the person deciding whether view.yml does anything.
+                // On by default: both gaps are about a figure that reads like a measurement unless the
+                // report says it is not one.
                 () -> assertTrue(settings.showKnownGaps()),
-                () -> assertTrue(withGaps.contains("culling"), withGaps),
                 () -> assertTrue(withGaps.contains("Emitted transforms"), withGaps),
                 () -> assertTrue(withGaps.contains("Rig diagnostics"), withGaps),
-                () -> assertFalse(withoutGaps.contains("culling"), withoutGaps));
+                () -> assertFalse(withoutGaps.contains("Emitted transforms"), withoutGaps),
+                () -> assertFalse(withoutGaps.contains("Rig diagnostics"), withoutGaps));
+    }
+
+    /**
+     * The gap list against the build it is a claim about.
+     *
+     * <p>This is the assertion a stale gap gets past, so it is written as a count rather than as "the
+     * ones we expect": {@code StatusSnapshot.KnownGap} used to carry a third constant saying per-viewer
+     * culling had no loop and no viewer sampler, which stayed in the enum after {@code ModelRuntime}
+     * grew both and {@code start()} started both. The health report therefore told an operator that
+     * {@code view.yml} was inert in exactly the state where it was not — under a heading promising the
+     * figures the plugin cannot measure, and contradicting the enable line two lines above it in the
+     * same console.
+     *
+     * <p>A count cannot prove a surviving gap is still true — only reading the code can, and
+     * {@code KnownGap}'s own documentation now says that is the price of admission for a constant. What
+     * it does do is make <em>adding</em> one a deliberate edit to a test whose comment explains what is
+     * owed, instead of a one-line enum append nothing notices.
+     */
+    @Test
+    void thereAreExactlyTwoKnownGapsAndNeitherIsAboutPerViewerCulling() {
+        final String sentences = String.join("\n",
+                plain(StatusReport.health(StatusFixtures.healthy(), StatusFixtures.settings())));
+
+        assertAll(
+                () -> assertEquals(2, StatusSnapshot.KnownGap.values().length),
+                // The retired one. ViewLoop and ViewerSampler are built in ModelRuntime's constructor
+                // and dispatched by start(), so neither word may come back without the loop going away.
+                () -> assertFalse(sentences.contains("culling"), sentences),
+                () -> assertFalse(sentences.contains("view.yml"), sentences));
+    }
+
+    /**
+     * The verdict word is the operator's MiniMessage and has to be rendered as such.
+     *
+     * <p>It reaches both of the two lines a healthy server's short report consists of, which is what
+     * made this the most-read bug in the command: the default of {@code status.health.verdictHealthy} is
+     * {@code <green>healthy}, it was substituted through an <em>unparsed</em> placeholder, and the
+     * report printed the nine literal characters of the tag along with the word.
+     *
+     * <p>Asserting the absence of {@code <green>} in the plain text is the whole test. A rendered tag
+     * leaves no trace in plain text by construction, so "the tag is not in the flattened line" is
+     * exactly "the tag was parsed" — and it is a claim the old code could not have satisfied.
+     */
+    @Test
+    void theVerdictIsRenderedRatherThanPrintedAsItsOwnMiniMessageSource() {
+        final StatusSettings settings = StatusFixtures.withoutGaps();
+        final List<Component> lines = StatusReport.health(StatusFixtures.healthy(), settings);
+        final List<String> rendered = plain(lines);
+
+        assertAll(
+                () -> assertEquals(2, rendered.size(), rendered.toString()),
+                // The word survives.
+                () -> assertTrue(rendered.get(0).contains("healthy"), rendered.get(0)),
+                () -> assertTrue(rendered.get(1).contains("healthy"), rendered.get(1)),
+                // Its tag does not.
+                () -> assertFalse(rendered.get(0).contains("<green>"), rendered.get(0)),
+                () -> assertFalse(rendered.get(1).contains("<green>"), rendered.get(1)),
+                // And it is the tag's colour that carries it instead, which is what the operator asked
+                // for by writing the tag at all.
+                () -> assertTrue(carries(lines.get(0), NamedTextColor.GREEN), lines.get(0).toString()),
+                () -> assertTrue(carries(lines.get(1), NamedTextColor.GREEN), lines.get(1).toString()));
+    }
+
+    /**
+     * Every other configured fragment substituted into a template, held to the same rule.
+     *
+     * <p>The verdict was the one observed, and it was never the only one: a part label, a metric label
+     * and a gap sentence are all {@code command.yml} keys documented as MiniMessage and all of them are
+     * substituted. The shipped defaults for the labels happen to carry no tags, so an operator styling
+     * one is the only person who would ever have seen it — which is precisely the failure that reaches
+     * nobody's bug report. This re-colours one of each and asserts the tag is gone from the output.
+     */
+    @Test
+    void aStyledPartMetricOrGapLabelIsRenderedRatherThanPrinted() {
+        final StatusSettings defaults = StatusFixtures.verbose();
+        final StatusSettings styled = new StatusSettings(
+                defaults.verbose(), true, defaults.box(),
+                withPartRigs(defaults.health(), "<red><bold>rigs"),
+                withMetricModels(defaults.statistics(), "<aqua>models bound"));
+
+        final String health = String.join("\n",
+                plain(StatusReport.health(StatusFixtures.healthy(), styled)));
+        final String statistics = String.join("\n",
+                plain(StatusReport.statistics(StatusFixtures.healthy(), styled)));
+
+        assertAll(
+                () -> assertTrue(health.contains("rigs"), health),
+                () -> assertFalse(health.contains("<red>"), health),
+                () -> assertFalse(health.contains("<bold>"), health),
+                () -> assertTrue(statistics.contains("models bound"), statistics),
+                () -> assertFalse(statistics.contains("<aqua>"), statistics),
+                // The gap sentences are substituted the same way and already were; this pins it.
+                () -> assertFalse(health.contains("<gray>"), health));
+    }
+
+    /**
+     * Column alignment is measured on the rendered width, so a styled label must not widen its column.
+     *
+     * <p>The alignment half of the same bug. An unparsed {@code <red><bold>rigs} is eighteen plain
+     * characters where the viewer sees four, so every other row in the report was padded out to a width
+     * nobody could see — a column straight in the file and crooked in the terminal, which is the exact
+     * failure the "measure what a viewer sees" rule exists to prevent.
+     */
+    @Test
+    void aStyledLabelDoesNotWidenItsColumn() {
+        final StatusSettings defaults = StatusFixtures.verbose();
+        final StatusSettings styled = new StatusSettings(
+                defaults.verbose(), defaults.showKnownGaps(), defaults.box(),
+                withPartRigs(defaults.health(), "<red><bold>rigs"), defaults.statistics());
+
+        final int plainWidth = widestRow(StatusReport.health(StatusFixtures.healthy(), defaults));
+        final int styledWidth = widestRow(StatusReport.health(StatusFixtures.healthy(), styled));
+
+        assertEquals(plainWidth, styledWidth);
+    }
+
+    private static int widestRow(@NotNull List<Component> lines) {
+        return plain(lines).stream()
+                .filter(line -> line.startsWith("│"))
+                .mapToInt(String::length)
+                .max()
+                .orElseThrow();
+    }
+
+    /** Whether {@code line} or any of its children is coloured {@code colour}. */
+    private static boolean carries(@NotNull Component line, @NotNull NamedTextColor colour) {
+        if (colour.equals(line.color())) {
+            return true;
+        }
+        return line.children().stream().anyMatch(child -> carries(child, colour));
+    }
+
+    /** The health labels with the rig part renamed, which is the only field these tests vary. */
+    private static @NotNull StatusSettings.Health withPartRigs(
+            @NotNull StatusSettings.Health labels,
+            @NotNull String partRigs
+    ) {
+        return new StatusSettings.Health(labels.title(), labels.partCell(), labels.stateOk(),
+                labels.stateDegraded(), labels.stateDown(), labels.verdictHealthy(),
+                labels.verdictDegraded(), labels.verdictFaulted(), labels.partRenderer(),
+                labels.partConfiguration(), partRigs, labels.partSimulation(), labels.partDrivers(),
+                labels.partAi(), labels.partInput(), labels.rendererActive(), labels.rendererMissing(),
+                labels.configurationLive(), labels.configurationTrouble(), labels.rigsLoaded(),
+                labels.loopRunning(), labels.loopStopped(), labels.loopRedispatch(), labels.aiActive(),
+                labels.aiUnavailable(), labels.inputActive(), labels.inputDegraded(), labels.summary(),
+                labels.gapLine(), labels.gapEmissionMetrics(), labels.gapRigDiagnostics());
+    }
+
+    /** The statistics labels with the model metric renamed. */
+    private static @NotNull StatusSettings.Statistics withMetricModels(
+            @NotNull StatusSettings.Statistics labels,
+            @NotNull String metricModels
+    ) {
+        return new StatusSettings.Statistics(labels.title(), labels.metricCell(), labels.valueCell(),
+                labels.noteCell(), metricModels, labels.metricDecorations(), labels.metricVehicles(),
+                labels.metricRegistered(), labels.metricSimulations(), labels.metricDrivers(),
+                labels.metricRigs(), labels.metricRigBones(), labels.metricPosedBones(),
+                labels.metricSimulationRate(), labels.metricEmissionRate(),
+                labels.metricTransformRate(), labels.metricInputBindings(), labels.metricInputIssues(),
+                labels.noteVehicleEntries(), labels.noteEmissionWindow(), labels.noteTransformRate(),
+                labels.noteRedispatchPending(), labels.summary());
     }
 
     @Test

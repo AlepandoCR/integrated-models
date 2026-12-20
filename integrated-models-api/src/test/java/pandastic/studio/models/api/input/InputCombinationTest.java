@@ -28,7 +28,7 @@ final class InputCombinationTest {
     private static final long MILLISECOND = InputTuning.NANOS_PER_MILLISECOND;
     private static final long NOW = 10_000L * MILLISECOND;
 
-    private static final InputTuning TUNING = InputTuning.ofMillis(250L, 500L, 250L, 1_500L);
+    private static final InputTuning TUNING = InputTuning.ofMillis(250L, 500L, 250L);
 
     // ------------------------------------------------------------------- matching
 

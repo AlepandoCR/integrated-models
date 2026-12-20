@@ -88,6 +88,40 @@ final class FoliaBrainInstallation implements BrainInstallation {
         return this.brain != null;
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>One call of the server's own {@code stopAll}, which is exactly what {@link #uninstall()} already
+     * makes two lines above the brain swap. Its body reads the world's game time, walks the brain's
+     * running behaviours and calls each one's stop, and touches nothing else — no activity set, no memory,
+     * no available-behaviour map — so the brain this leaves behind is the brain it was handed, with
+     * nothing running. Verified against the server this build targets, where that method is five
+     * instructions of setup and a loop.
+     *
+     * <p>Checked against the same two preconditions as the uninstall and for the same reasons: a stop
+     * callback is a plan's own body running against a live creature, and the stop needs the server-side
+     * level. The latch is <em>not</em> touched, because this leaves the installation live.
+     */
+    @Override
+    public void stopRunningBehaviours() {
+        final Brain<LivingEntity> installed = this.brain;
+        if (installed == null) {
+            return;
+        }
+        if (!Bukkit.isOwnedByCurrentRegion(this.entity.getBukkitEntity())) {
+            throw new IllegalStateException("Plan '" + this.planName + "' cannot have its running"
+                    + " behaviours stopped on " + describe() + " from this thread: a stop callback runs"
+                    + " the plan's own body against a live creature, and the platform has no mode that"
+                    + " would catch it");
+        }
+        if (!(this.entity.level() instanceof ServerLevel level)) {
+            // Unreachable on a server, and asserted rather than assumed, exactly as the uninstall does.
+            throw new IllegalStateException("Plan '" + this.planName + "' cannot have its running"
+                    + " behaviours stopped on " + describe() + ": its level is not a server level");
+        }
+        installed.stopAll(level, this.entity);
+    }
+
     @Override
     public void uninstall() {
         final Brain<LivingEntity> installed = this.brain;

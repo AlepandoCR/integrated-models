@@ -218,14 +218,14 @@ public interface CommandSettings {
     /**
      * Whether the health report names the figures this plugin cannot measure.
      *
-     * <p>Three of them, each with its own key below. They are worth saying out loud: a report that
-     * silently omitted the per-viewer culler would be read as "culling is working", which is the one
-     * wrong conclusion this command must not invite.
+     * <p>Two of them, each with its own key below. They are worth saying out loud: the statistics report
+     * prints a transform rate that is derived rather than counted, and a rig that failed to compile is
+     * simply absent from the rig total — both read as measurements to anybody not told otherwise.
      *
      * @return whether to list the known gaps
      */
     @ConfigValue(fieldName = "status.showKnownGaps",
-            comment = "Whether the health report names the three figures this plugin cannot measure (see status.health.gap*). On by default: a report that silently omitted the per-viewer culler reads as 'culling is working', which is the one wrong conclusion the command must not invite.")
+            comment = "Whether the health report names the two figures this plugin cannot measure (see status.health.gap*). On by default: both of them read as measurements to anybody not told otherwise — the transform rate is derived from the emission rate rather than counted, and a rig that failed to compile is absent from the rig total rather than reported.")
     default boolean statusShowKnownGaps() {
         return true;
     }
@@ -506,7 +506,7 @@ public interface CommandSettings {
 
     /** One known gap, repeated once per gap. Placeholder: {@code gap}. */
     @ConfigValue(fieldName = "status.health.gapLine",
-            comment = "One known gap under the health summary, repeated once per gap. Placeholder: gap, one of the three sentences below. Blank omits all of them, as does status.showKnownGaps: false. MiniMessage.")
+            comment = "One known gap under the health summary, repeated once per gap. Placeholder: gap, one of the two sentences below. Blank omits all of them, as does status.showKnownGaps: false. MiniMessage.")
     default String statusHealthGapLine() {
         return "<dark_gray>?</dark_gray> <gray><gap>";
     }
@@ -519,7 +519,7 @@ public interface CommandSettings {
      * renderer a new module rather than a rewrite.
      */
     @ConfigValue(fieldName = "status.health.gapEmissionMetrics",
-            comment = "Sentence naming the first known gap: emitted transforms are not counted anywhere the engine can read. The only counter lives on the backend's pose sink, and the engine may not reference the backend. The statistics report prints the nominal rate instead and says so. Blank omits this line. MiniMessage.")
+            comment = "Sentence naming the first of the two known gaps: emitted transforms are not counted anywhere the engine can read. The only counter lives on the backend's pose sink, and the engine may not reference the backend. The statistics report prints the nominal rate instead and says so. Blank omits this line. MiniMessage.")
     default String statusHealthGapEmissionMetrics() {
         return "Emitted transforms are not measured: the only counter lives in the rendering backend,"
                 + " which the engine may not reference. /imstats prints the nominal rate instead.";
@@ -527,19 +527,20 @@ public interface CommandSettings {
 
     /** The sentence for rig diagnostics not being retained. */
     @ConfigValue(fieldName = "status.health.gapRigDiagnostics",
-            comment = "Sentence naming the second known gap: rig diagnostics are logged at load and then dropped, so 'three rigs loaded' is exact and 'and one was refused' is unanswerable afterwards. Blank omits this line. MiniMessage.")
+            comment = "Sentence naming the second of the two known gaps: rig diagnostics are logged at load and then dropped, so 'three rigs loaded' is exact and 'and one was refused' is unanswerable afterwards. Blank omits this line. MiniMessage.")
     default String statusHealthGapRigDiagnostics() {
         return "Rig diagnostics are not retained: a rig that failed to compile is simply absent from the"
                 + " count. The console at load or reload time is where they were written.";
     }
 
-    /** The sentence for the per-viewer culler having no loop. */
-    @ConfigValue(fieldName = "status.health.gapViewCulling",
-            comment = "Sentence naming the third known gap: the per-viewer culler is built and has no loop and no viewer sampler, so every key in view.yml is inert and a decoration is seen by exactly the players a consumer called show for. Blank omits this line — and removing it is what makes the report read as 'culling is working'. MiniMessage.")
-    default String statusHealthGapViewCulling() {
-        return "Per-viewer culling is not running: it has no loop and no viewer sampler, so view.yml is"
-                + " inert and a decoration is seen by exactly the players a consumer showed it to.";
-    }
+    // There is deliberately no third gap sentence. status.health.gapViewCulling used to be here, saying
+    // per-viewer culling had no loop and no viewer sampler and that view.yml was inert. ModelRuntime
+    // builds a ViewLoop and a ViewerSampler, start() starts both, and the enable log states the period
+    // and the ranges — so the key was a configurable sentence stating the opposite of what the same
+    // console said two lines earlier, in the one command whose whole contract is honesty. It was removed
+    // with the enum constant it was keyed on; see StatusSnapshot.KnownGap for why a gap has to be deleted
+    // by whatever makes it false. An operator upgrading keeps the stale key in their file, where nothing
+    // reads it.
 
     // ------------------------------------------------------------------ status.statistics.*
 

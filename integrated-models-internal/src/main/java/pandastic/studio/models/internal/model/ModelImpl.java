@@ -121,12 +121,59 @@ public abstract class ModelImpl<BaseEntityType extends Entity> extends Scheduled
 
     @Override
     public void despawn() {
-        if(this.entityTracker != null){
-            this.entityTracker.close();
+        release(true);
+    }
+
+    /**
+     * The platform telling us the base entity has been retired — removed, unloaded, or moved out from
+     * under its own scheduler.
+     *
+     * <p>Handed to {@code runAtFixedRate} as the retired callback in {@link #start()}, and <strong>it
+     * runs for the first time in this project's history</strong>: before {@link #isSpawned()} was
+     * corrected, {@code start()} only ever scheduled a task for a model whose tracker was already
+     * closed, so a task was never attached to a live entity and the platform never had one to retire.
+     *
+     * <p>It is therefore deliberately <em>not</em> {@link #despawn()}. A retired callback runs in
+     * critical code that may neither remove entities nor defer — the scheduler that would run the
+     * deferred work is the one that has just retired. Both of the things {@code despawn()} does are
+     * entity removal: {@link Entity#remove()} on our own base entity, and {@link ModelHandle#close()},
+     * which the seam documents as removing whatever real entities the renderer created for hitboxes. So
+     * this path performs neither and only drops the two references, which is what takes the model out of
+     * {@link #isSpawned()}.
+     *
+     * <p>Declining the close costs nothing, and that is the same conclusion
+     * {@code RiggedModelImpl.release} and {@code VehicleImpl.release} already reached about this renderer
+     * on their own retired paths: the renderer's close is latched behind a compare-and-set and it closes
+     * its own registry from its entity-removal hook, so the handle is collected either way. Doing it from
+     * here would mean removing entities from inside critical code to achieve what has already happened.
+     */
+    private void onEntityRetired() {
+        release(false);
+    }
+
+    /**
+     * Forgets the entity, and closes the renderer's handle and removes the entity only when allowed to.
+     *
+     * <p>{@code removeEntity} gates <strong>both</strong> removals rather than only
+     * {@link Entity#remove()}, because closing the handle is entity removal too — see
+     * {@link ModelHandle#close()}, and {@link #onEntityRetired()} for why the retired path may do
+     * neither. The two sibling teardowns in the rig pipeline gate their own renderer release on exactly
+     * this flag, for exactly this platform rule.
+     *
+     * @param removeEntity whether this caller may remove entities at all, which only a retired callback
+     *                     may not
+     */
+    private void release(boolean removeEntity) {
+        if (this.entityTracker != null) {
+            if (removeEntity) {
+                this.entityTracker.close();
+            }
             this.entityTracker = null;
         }
         if (this.baseEntity != null) {
-            this.baseEntity.remove();
+            if (removeEntity) {
+                this.baseEntity.remove();
+            }
             this.baseEntity = null;
         }
     }
@@ -185,39 +232,47 @@ public abstract class ModelImpl<BaseEntityType extends Entity> extends Scheduled
     /**
      * {@inheritDoc}
      *
-     * <p><strong>The guard below is inverted and is left that way deliberately.</strong> It was ported
-     * verbatim from the project this one came from, it reads as a defect because it is one — the body
-     * runs precisely when the model is <em>not</em> spawned, and then asserts non-null on the path where
-     * both fields can be null — and changing it is a behaviour change nobody has signed off. The return
-     * type moved from {@code void} to {@code boolean} when the model kinds were unified; the condition
-     * did not. See {@link #isSpawned()}, which is inverted in the matching way.
+     * <p>Bails out when the model is <strong>not</strong> usable, which is the guard this method's own
+     * documentation always claimed and the opposite of the one it carried. It used to open with
+     * {@code if (isSpawned()) return false;} over an {@link #isSpawned()} that was itself inverted, so
+     * the body ran exactly when both fields could be null and two {@code assert}s stood in for the check
+     * — on a server, where assertions are disabled, those were NPE candidates rather than guards. Both
+     * halves were corrected together, because correcting one of them in isolation changes what the other
+     * does; see {@link #isSpawned()}.
+     *
+     * <h2>Why the two fields are read into locals</h2>
+     * {@link #isSpawned()} reads the same two fields, so asking it and then dereferencing them is two
+     * reads with a {@link #despawn()} from another thread possible in between — and {@code despawn()} is
+     * documented as safe from any thread. The locals make it one read each: the predicate decides about
+     * exactly the values that are then used. That is the part an {@code assert} could not carry even
+     * with {@code -ea}.
      */
     @Override
     public boolean hide(@NotNull Player player) {
-        if (isSpawned()) return false;
+        final ModelHandle handle = this.entityTracker;
+        final BaseEntityType entity = this.baseEntity;
+        if (!isSpawned(handle, entity)) return false;
 
-        assert this.entityTracker != null; // isSpawned checks for nullability
         // Answers false for a player the renderer has never seen, which is what the renderer-side
         // presence check used to express before the backend moved behind ModelHandle.
-        this.entityTracker.hide(player);
-        assert this.baseEntity != null;
-        player.hideEntity(plugin, this.baseEntity);
+        handle.hide(player);
+        player.hideEntity(plugin, entity);
         return true;
     }
 
     /**
      * {@inheritDoc}
      *
-     * <p>The same inverted guard as {@link #hide(Player)}, left alone for the same reason.
+     * <p>The same corrected guard as {@link #hide(Player)}, read once into locals for the same reason.
      */
     @Override
     public boolean show(@NotNull Player player) {
-        if (isSpawned()) return false;
+        final ModelHandle handle = this.entityTracker;
+        final BaseEntityType entity = this.baseEntity;
+        if (!isSpawned(handle, entity)) return false;
 
-        assert this.entityTracker != null; // isSpawned checks for nullability
-        this.entityTracker.show(player);
-        assert this.baseEntity != null;
-        player.showEntity(plugin, this.baseEntity);
+        handle.show(player);
+        player.showEntity(plugin, entity);
         return true;
     }
 
@@ -248,44 +303,91 @@ public abstract class ModelImpl<BaseEntityType extends Entity> extends Scheduled
     /**
      * {@inheritDoc}
      *
-     * <p><strong>Inverted, and left that way deliberately.</strong> The third condition answers "not
-     * spawned" for a live tracker and "spawned" for a closed one. Ported verbatim, listed as a known
-     * pre-existing defect, and not fixed here: it interacts with {@link #hide(Player)},
-     * {@link #show(Player)} and {@link #start()}, so correcting one of the four in isolation changes
-     * observable behaviour. Note that {@code isAlive()}, which
-     * {@link pandastic.studio.models.api.model.Model} defines as an alias of this method, therefore
-     * inherits the same inversion — it is one bug under two names, not two bugs.
+     * <p>A live handle now reports <strong>spawned</strong>. The third condition used to read
+     * {@code if (!this.entityTracker.isClosed()) return false;}, which answered "not spawned" for a live
+     * tracker and "spawned" for a closed one, and {@code isAlive()} — which
+     * {@link pandastic.studio.models.api.model.Model} defines as an alias of this method — inherited it,
+     * so it was one bug under two names. It is corrected together with {@link #hide(Player)},
+     * {@link #show(Player)} and {@link #start()}, because all four read this one predicate and
+     * correcting any of them alone changes what the others do.
      */
     @Override
     public boolean isSpawned() {
-        if(this.baseEntity == null || this.entityTracker == null ) return false;
-        if(!this.entityTracker.isClosed()) return false;
-        if(this.baseEntity.isDead()) return false;
-        return this.baseEntity.isValid();
+        return isSpawned(this.entityTracker, this.baseEntity);
     }
 
     /**
-     * We can assert since {@link #isSpawned}  checks nullability
-     **/
+     * Whether a handle and an entity together describe a model that is in the world and being driven.
+     *
+     * <p>The whole of {@link #isSpawned()}, as a function of its two inputs rather than of this
+     * object's fields. Two things want it that way. A caller that is about to <em>use</em> both of them
+     * — {@link #hide(Player)}, {@link #show(Player)}, {@link #start()} — reads each field once into a
+     * local and asks about those, so no concurrent {@code despawn()} can land between the decision and
+     * the use. And it is the one part of this class a test can reach: constructing a {@code ModelImpl}
+     * needs a resolved renderer backend, a loaded {@code JavaPlugin} and a real entity, none of which
+     * exists in a pure JVM suite, while this predicate needs neither — and it is the part that was
+     * wrong.
+     *
+     * @param handle the renderer's handle, or {@code null} while nothing is bound
+     * @param entity the base entity, or {@code null} while nothing is bound
+     * @return whether the pair describes a spawned model
+     */
+    static boolean isSpawned(@Nullable ModelHandle handle, @Nullable Entity entity) {
+        if (handle == null || entity == null) return false;
+        if (handle.isClosed()) return false;
+        if (entity.isDead()) return false;
+        return entity.isValid();
+    }
+
+    /**
+     * Starts the one task every {@link ModelScheduledComponent} of this model is ticked from.
+     *
+     * <p>Scheduled on the base entity's own entity scheduler, which is what makes it Folia-safe: the
+     * body only runs while the entity exists and always on the region thread that owns it.
+     *
+     * <h2>What this now does that it never did</h2>
+     * It schedules for a <em>live</em> model. With {@link #isSpawned()} inverted, the guard below only
+     * ever passed for a model whose tracker was already closed, so three things in here had never
+     * happened on a server:
+     *
+     * <ol>
+     *   <li><strong>The body's own gate fires on a model that was alive and is not any more</strong> —
+     *       the ordinary end of a model's life. It used to {@code task.cancel()} and then
+     *       <em>fall through</em> to tick the components anyway, which is one pass of consumer code over
+     *       a model with no entity and a closed handle. It now returns, and it cancels through
+     *       {@link #stop()} as well as through the task it was handed: the first body can run before
+     *       {@code start()} has finished storing the task, and then {@code stop()} alone would find
+     *       nothing to cancel while the running task would never be cancelled at all.</li>
+     *   <li><strong>The retired callback can run</strong>, which is why it is no longer
+     *       {@code this::despawn}. See {@link #onEntityRetired()}.</li>
+     *   <li><strong>A model can hold a task at all</strong>, so {@link #stop()} and
+     *       {@code setTask}'s cleanup have something to cancel.</li>
+     * </ol>
+     */
     @Override
+    // getComponentsByType erases the component's own type parameter, so the cast below cannot be
+    // checked. It cannot fail either: every element of the list was added through addComponent, whose
+    // parameter is a ModelComponent<BaseEntityType>. Carried over from the source project with the
+    // comment that justifies it.
     @SuppressWarnings("unchecked")
     public void start() {
-        if(isSpawned()){
-            assert this.baseEntity != null;
-            var scheduledTask = this.baseEntity.getScheduler().runAtFixedRate(plugin, task -> {
-                    if(!isSpawned()){
-                        task.cancel();
-                    }
+        final BaseEntityType entity = this.baseEntity;
+        if (!isSpawned(this.entityTracker, entity)) return;
 
-                this.getComponentsByType(ModelScheduledComponent.class)
-                        .forEach(component -> ((ModelScheduledComponent<BaseEntityType>) component).onTick());
-            },  this::despawn, 1L, 1L);
-
-            if(scheduledTask != null){
-                this.setTask(scheduledTask, ScheduledTask::cancel);
+        var scheduledTask = entity.getScheduler().runAtFixedRate(plugin, task -> {
+            if (!isSpawned()) {
+                task.cancel();
+                stop();
+                return;
             }
-        }
 
+            this.getComponentsByType(ModelScheduledComponent.class)
+                    .forEach(component -> ((ModelScheduledComponent<BaseEntityType>) component).onTick());
+        }, this::onEntityRetired, 1L, 1L);
+
+        if (scheduledTask != null) {
+            this.setTask(scheduledTask, ScheduledTask::cancel);
+        }
     }
 
     @Override

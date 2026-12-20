@@ -11,7 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * {@code input.yml}: five windows, two switches and a fault policy.
+ * {@code input.yml}: four windows, two switches and a fault policy.
  *
  * <h2>What is worth testing here, and why it is not the ranges</h2>
  * The ranges are input-sanity ceilings and nothing reads them to decide how a gesture is judged, so a
@@ -67,8 +67,6 @@ class InputConfigTest {
                         mapped.tuning().holdThresholdNanos()),
                 () -> assertEquals(250L * InputTuning.NANOS_PER_MILLISECOND,
                         mapped.tuning().repeatIntervalNanos()),
-                () -> assertEquals(1_500L * InputTuning.NANOS_PER_MILLISECOND,
-                        mapped.tuning().staleAfterNanos()),
                 () -> assertEquals(100L * InputTuning.NANOS_PER_MILLISECOND,
                         mapped.pulseVisibilityNanos()),
                 () -> assertTrue(mapped.packetSourceEnabled()),
@@ -80,7 +78,7 @@ class InputConfigTest {
 
     @Test
     void everyWindowIsConvertedFromTheFiguresTheFileStates() {
-        // Not one window: all five, because a conversion applied to four of them and not the fifth is
+        // Not one window: all four, because a conversion applied to three of them and not the fourth is
         // exactly the kind of mistake that reads correctly in the diff.
         final ConfigMapper.Result result = mapInput(new InputSettings() {
             @Override
@@ -99,11 +97,6 @@ class InputConfigTest {
             }
 
             @Override
-            public int staleAfterMillis() {
-                return 4;
-            }
-
-            @Override
             public int actionPulseVisibilityMillis() {
                 return 5;
             }
@@ -117,7 +110,6 @@ class InputConfigTest {
                 () -> assertEquals(1_000_000L, mapped.tuning().doubleTapWindowNanos()),
                 () -> assertEquals(2_000_000L, mapped.tuning().holdThresholdNanos()),
                 () -> assertEquals(3_000_000L, mapped.tuning().repeatIntervalNanos()),
-                () -> assertEquals(4_000_000L, mapped.tuning().staleAfterNanos()),
                 () -> assertEquals(5_000_000L, mapped.pulseVisibilityNanos())
         );
     }

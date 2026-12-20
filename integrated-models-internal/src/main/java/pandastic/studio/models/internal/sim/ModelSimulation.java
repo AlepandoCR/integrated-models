@@ -9,8 +9,10 @@ import pandastic.studio.models.api.pose.Pose;
 import pandastic.studio.models.api.render.EmissionCadence;
 import pandastic.studio.models.api.render.PoseSink;
 import pandastic.studio.models.api.rig.Rig;
+import pandastic.studio.models.internal.render.PendingEmissionSink;
 
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * One model's physics: a rig, its pose, its solver state, the latest driver sample, and where the
@@ -35,6 +37,21 @@ import java.util.Objects;
  * <h2>At rest means silent</h2>
  * See {@link #step(long)}. This is the single biggest bandwidth lever in the design.
  *
+ * <h2>Four writers on the pose, in one order</h2>
+ * Locomotion writes absolute values, a hand-authored {@linkplain AnimationStage animation} adds or replaces
+ * per track, a consumer's {@linkplain BoneHolds hold} adds a commanded angle on top, and the physics adds
+ * secondary motion last. The order is not negotiable and each inversion fails quietly: locomotion after an
+ * animation or a hold would erase it, and physics before either would be perturbing a bone that is about to
+ * be moved somewhere else.
+ *
+ * <p>The two middle layers differ in exactly one respect and it is a stated rule rather than an accident of
+ * which file somebody edited. A held bone's own physics is <strong>suspended</strong> — the owner's ruling
+ * about what a hand on a control means, and the one place a layer here replaces another. An <em>animated</em>
+ * bone's physics stays live, because an animation is the model moving itself and the swing is exactly what
+ * the sleeve, the beard and the skirts should react to. Which is enforced by where the value is read:
+ * {@link AnimationStage#advance} takes no {@link PhysicsState}, so no animation path can reach {@code suspend}
+ * even by accident.
+ *
  * <h2>One settings snapshot per step</h2>
  * The solver, the cadence and the interpolation window all come from a {@link SimulationSettingsSource},
  * read <strong>exactly once</strong> at the top of {@link #step(long)}. That is the same discipline the
@@ -58,7 +75,77 @@ public final class ModelSimulation {
     private final @NotNull SimulationSettingsSource settings;
     private final @NotNull Pose pose;
     private final @NotNull PoseSink sink;
+
+    /**
+     * {@link #sink} again when it can hold a change of its own, and {@code null} when it cannot.
+     *
+     * <p>Resolved once, in the constructor, rather than tested on every step: the question is asked from
+     * the rest gate, which is on the step's hot path, and a capability a sink either has or has not for
+     * its whole life has no business being re-discovered twenty times a second. See
+     * {@link PendingEmissionSink} for what the question is and why the rest gate cannot be correct
+     * without it.
+     */
+    private final @Nullable PendingEmissionSink pending;
+
     private final @NotNull DriverHolder driver;
+
+    /**
+     * Where a consumer publishes the bones it is holding at a commanded rotation.
+     *
+     * <p>The second seam of the same shape as {@link #driver}: read <strong>once</strong> per step, by
+     * identity, because a value read twice could straddle a {@code hold} and have the pose and the
+     * suspension disagree about the same bone within one step.
+     */
+    private final @NotNull BoneHoldHolder holds;
+
+    /**
+     * The holds the previous step applied, kept so a release can be detected and the bone's physics
+     * seeded from the angle the hold left it at. Compared by identity; see {@link BoneHolds}.
+     */
+    private @NotNull BoneHolds appliedHolds = BoneHolds.NONE;
+
+    /**
+     * Whether a hold has changed since the last emission.
+     *
+     * <h2>The hazard this field exists for</h2>
+     * Emission is gated on something being dirty, and a hold moves a bone the dirty gate cannot see. A
+     * structural bone — no physics, no clip, which is what a sled's throttle and brake are — leaves both
+     * layers of the rest test permanently settled, so a model that has already emitted its settling pose
+     * returns from {@link #step(long)} before the sink is ever called. The held angle would then be
+     * computed every step and never put on the wire: precisely the "the control changes tint but never
+     * moves" shape this seam exists to remove.
+     *
+     * <p>Set when the published value's identity changes, cleared only <em>after</em> the sink has
+     * accepted — like {@link #restEmitted}, so a sink that throws gets another chance rather than
+     * silently costing the model the commanded angle.
+     *
+     * <p>It overrides the rest gate <strong>without</strong> re-arming the settling emission, because a
+     * held bone is an angle standing still rather than motion. Counting it as motion would make every
+     * hold cost a second, identical emission as the model settled again.
+     */
+    private boolean holdsDirty;
+
+    /**
+     * Where a consumer publishes the hand-authored animations it wants playing, or {@code null} for a model
+     * that cannot play one.
+     *
+     * <p>The third seam of {@link #driver}'s and {@link #holds}' shape, and drained <strong>once</strong> per
+     * step for the same reason: a set read twice could start an animation after the pose was written and
+     * before the physics ran, so the pose and the secondary motion would disagree about the same bone inside
+     * one step.
+     */
+    private final @Nullable AnimationHolder animations;
+
+    /**
+     * The live animations and their phases, or {@code null} when {@link #animations} is.
+     *
+     * <p>Non-null exactly when the holder is, which is what lets the step ask about one and dereference the
+     * other. Owned by the simulation rather than by the model — it holds a phase, so two simulations sharing
+     * one would animate in lockstep — whereas the holder is the model's, so an animation played before a
+     * deferred spawn is in force on the first step.
+     */
+    private final @Nullable AnimationStage animation;
+
     private final int headBone;
 
     /**
@@ -113,7 +200,7 @@ public final class ModelSimulation {
     }
 
     /**
-     * A simulation that also walks.
+     * A simulation that also walks, with its own, unreachable hold holder.
      *
      * @param settings   where the solver, the cadence and the emission window are read from, once per
      *                   step. A model that needs its own emission rate gets its own source
@@ -129,10 +216,81 @@ public final class ModelSimulation {
             @NotNull DriverHolder driver,
             @Nullable LocomotionStage locomotion
     ) {
+        this(rig, settings, sink, driver, locomotion, new BoneHoldHolder());
+    }
+
+    /**
+     * A simulation sharing {@code holds} with whatever a consumer calls.
+     *
+     * @param holds where commanded bone rotations arrive from. Owned by the <em>model</em> rather than by
+     *              this simulation, so a hold set before a deferred spawn is already in force on the
+     *              first step and a hold survives the rebuild a calibration reload causes
+     * @throws IllegalArgumentException if any bone's tuning would diverge at the solver's step size, or
+     *                                 if {@code locomotion}'s binding expects a different bone count
+     *                                 from {@code rig}
+     */
+    public ModelSimulation(
+            @NotNull Rig rig,
+            @NotNull SimulationSettingsSource settings,
+            @NotNull PoseSink sink,
+            @NotNull DriverHolder driver,
+            @Nullable LocomotionStage locomotion,
+            @NotNull BoneHoldHolder holds
+    ) {
+        this(rig, settings, sink, driver, locomotion, holds, null, null);
+    }
+
+    /**
+     * A simulation that can also play hand-authored animations, with no stepped-channel sink.
+     *
+     * @param animations where a consumer publishes the animations it wants playing, or {@code null} for a
+     *                   model that cannot play one. Owned by the <em>model</em>, exactly as {@code holds} is
+     * @throws IllegalArgumentException if any bone's tuning would diverge at the solver's step size, or
+     *                                 if {@code locomotion}'s binding expects a different bone count
+     *                                 from {@code rig}
+     */
+    public ModelSimulation(
+            @NotNull Rig rig,
+            @NotNull SimulationSettingsSource settings,
+            @NotNull PoseSink sink,
+            @NotNull DriverHolder driver,
+            @Nullable LocomotionStage locomotion,
+            @NotNull BoneHoldHolder holds,
+            @Nullable AnimationHolder animations
+    ) {
+        this(rig, settings, sink, driver, locomotion, holds, animations, null);
+    }
+
+    /**
+     * A simulation whose animations' stepped channels reach {@code boneStates}.
+     *
+     * @param animations where a consumer publishes the animations it wants playing, or {@code null} for a
+     *                   model that cannot play one
+     * @param boneStates where an animation's {@code glow} and {@code visible} transitions go, or
+     *                   {@code null} for a model whose rendering cannot take a per-bone state. Ignored
+     *                   when {@code animations} is {@code null}, because nothing could then send one
+     * @throws IllegalArgumentException if any bone's tuning would diverge at the solver's step size, or
+     *                                 if {@code locomotion}'s binding expects a different bone count
+     *                                 from {@code rig}
+     */
+    public ModelSimulation(
+            @NotNull Rig rig,
+            @NotNull SimulationSettingsSource settings,
+            @NotNull PoseSink sink,
+            @NotNull DriverHolder driver,
+            @Nullable LocomotionStage locomotion,
+            @NotNull BoneHoldHolder holds,
+            @Nullable AnimationHolder animations,
+            @Nullable BoneStateSink boneStates
+    ) {
+        this.holds = Objects.requireNonNull(holds, "holds");
+        this.animations = animations;
+        this.animation = animations == null ? null : new AnimationStage(rig, boneStates);
         this.locomotion = locomotion;
         this.rig = Objects.requireNonNull(rig, "rig");
         this.settings = Objects.requireNonNull(settings, "settings");
         this.sink = Objects.requireNonNull(sink, "sink");
+        this.pending = sink instanceof PendingEmissionSink capable ? capable : null;
         this.driver = Objects.requireNonNull(driver, "driver");
         this.headBone = rig.indexOf("head").orElse(-1);
         this.solver = settings.current().solver();
@@ -192,6 +350,22 @@ public final class ModelSimulation {
         // disagree about how fast the owner is moving within a single step.
         final PhysicsDriver sample = this.driver.current();
 
+        // ONE read, for the same reason, and compared by identity: see BoneHolds. A value read twice
+        // could be held when the pose is written and released by the time the physics is suspended.
+        final BoneHolds holds = this.holds.current();
+        // ONE drain, beside the two reads above and for their reason. The instructions are consumed here,
+        // at the top, rather than where they are applied: a set read twice could start an animation after
+        // the pose was written, so the pose and the physics would disagree about the same bone in one step.
+        final AnimationRequests animations =
+                this.animations == null ? AnimationRequests.NONE : this.animations.drain();
+        if (holds != this.appliedHolds) {
+            // Before the pose is touched, because a bone released this step has to get the angle the
+            // hold left it at — which is in the value being replaced, not in the new one.
+            BoneHolds.resumeReleased(this.appliedHolds, holds, this.state);
+            this.appliedHolds = holds;
+            this.holdsDirty = true;
+        }
+
         // The caller's job, and this is the caller. See the class javadoc.
         this.pose.reset();
 
@@ -208,27 +382,77 @@ public final class ModelSimulation {
                     this.driver.headYawRadians(), 0F);
         }
 
+        // After locomotion and the head view, before the holds and the solver. After locomotion because
+        // locomotion writes ABSOLUTE values, which is the only position from which a 'replace' track can
+        // take a bone away from the gait at all; before the solver because the solver reads a bone's
+        // ancestors' pose rotations, which is literally how an animated shoulder swings the sleeve hanging
+        // off it. Note what is NOT passed: there is no PhysicsState here, so an animated bone's physics
+        // stays live and no animation path can reach `suspend` without changing a signature.
+        if (this.animation != null) {
+            this.animation.advance(animations, this.pose, deltaSeconds);
+            final Set<String> playing = this.animation.reportIfChanged();
+            if (playing != null) {
+                Objects.requireNonNull(this.animations).report(playing);
+            }
+        }
+
+        // After the base pose and before the solver. A hold ADDS, so it replaces neither the gait nor
+        // the head; and it has to be in the pose before the solve because the solver reads a bone's
+        // ancestors' pose rotations to decide how far it was carried — a held bone's children swing with
+        // it exactly as they would under an animation. The same call suspends each held bone's own
+        // physics, which is the owner's ruling: something is holding it, so it has no independent
+        // motion. A no-op, to the bit, for a model nobody is holding.
+        holds.applyTo(this.pose, this.state);
+
         this.solver.solve(this.rig, this.state, this.pose, deltaSeconds, sample);
 
-        // Both layers have to be settled. Physics reaching rest while the gait is mid-stride is not an
+        // All three layers have to be settled. Physics reaching rest while the gait is mid-stride is not an
         // edge case — it is what a model walking at constant speed looks like — and treating it as rest
-        // would stop the packets with the legs still visibly swinging.
+        // would stop the packets with the legs still visibly swinging. The animation term is the same
+        // hazard a third time: a playing animation that did not clear this flag would be computed every
+        // step and emitted on none of them, because a resting model returns below before the sink is ever
+        // called. See AnimationStage#isSettled for why that term needs no pending-emission twin.
         final boolean atRest = this.state.isAtRest()
-                && (this.locomotion == null || this.locomotion.isSettled());
+                && (this.locomotion == null || this.locomotion.isSettled())
+                && (this.animation == null || this.animation.isSettled());
         if (!atRest) {
             this.restEmitted = false;
         }
 
         final EmissionCadence cadence = settings.cadence();
         final boolean emissionStep = cadence.shouldEmit(this.stepIndex++);
-        if (!emissionStep || (atRest && this.restEmitted)) {
+        // A changed hold is a pending EMISSION, not motion — a held bone is by definition standing
+        // still — so it overrides the rest gate without re-arming the settling update. That distinction
+        // is worth the extra term: treating a hold as motion would cost every hold a second, identical
+        // emission as the model "settled" again, and a controller pushing a new angle every tick would
+        // pay it on every one of them. See holdsDirty for what happens without any override at all.
+        // A sink that is holding an attitude of its own is the third pending-packet-without-motion case,
+        // beside a changed hold and for the same reason: a whole-model roll moves every bone's absolute
+        // transform without moving any bone's own angles, so nothing above can see it. Asked last and
+        // only on an emission step whose other terms have already decided to stay quiet, so a settled
+        // model asks it at most once per emission interval. See PendingEmissionSink.
+        if (!emissionStep
+                || (atRest && this.restEmitted && !this.holdsDirty && !isSinkPending())) {
             return;
         }
 
         this.sink.accept(this.rig, this.pose, cadence.interpolationTicks());
+        // Cleared after the sink returns, never before: a sink that throws on the emission carrying a
+        // commanded angle gets another chance on the next emission step rather than dropping it.
+        this.holdsDirty = false;
         if (atRest) {
             this.restEmitted = true;
         }
+    }
+
+    /**
+     * Whether the sink is holding an attitude the next pass would send, for a sink that can hold one.
+     *
+     * <p>{@code false} for every sink that cannot, which is every test double and every rig with no
+     * vehicle behind it — and in that case the gate is character for character the gate it always was.
+     */
+    private boolean isSinkPending() {
+        return this.pending != null && this.pending.hasPendingEmission();
     }
 
     /**
@@ -241,11 +465,20 @@ public final class ModelSimulation {
      * <p>Also drops the measured timestamp, so the next step measures zero rather than the whole gap,
      * and restarts the cadence phase, so the rebound model emits immediately instead of waiting out the
      * remainder of an interval it was not part of.
+     *
+     * <p>A playing animation is deliberately <strong>not</strong> restarted, where the gait is: the gait is
+     * derived state a reload invalidates, whereas an animation is a consumer's standing instruction, so
+     * rewinding it here would restart a boss's attack every time an operator saved a file. What the
+     * animation stage does drop is its belief about which stepped states it asserted; see
+     * {@link AnimationStage#reset()} for why forgetting beats releasing.
      */
     public void reset() {
         this.state.reset();
         if (this.locomotion != null) {
             this.locomotion.reset();
+        }
+        if (this.animation != null) {
+            this.animation.reset();
         }
         this.pose.reset();
         this.stepIndex = 0L;
@@ -328,12 +561,60 @@ public final class ModelSimulation {
     }
 
     /**
+     * Where a consumer publishes the bones it is holding at a commanded rotation.
+     *
+     * <p>The same holder the model owns, by construction, which is what makes a hold and a step two ends
+     * of one seam rather than two objects that happen to agree.
+     */
+    public @NotNull BoneHoldHolder holds() {
+        return this.holds;
+    }
+
+    /**
+     * Where a consumer publishes the hand-authored animations it wants playing, or {@code null} for a model
+     * that cannot play one.
+     *
+     * <p>The same holder the model owns, by construction, which is what makes a {@code play} and a step two
+     * ends of one seam rather than two objects that happen to agree.
+     */
+    public @Nullable AnimationHolder animations() {
+        return this.animations;
+    }
+
+    /**
+     * The live animations and their phases, or {@code null} when {@link #animations()} is.
+     *
+     * <p>A diagnostic and a test hook. A consumer asks the holder, which also accounts for instructions this
+     * stage has not drained yet.
+     */
+    public @Nullable AnimationStage animation() {
+        return this.animation;
+    }
+
+    /**
      * Whether everything has stopped changing, and therefore whether this model is costing any
-     * bandwidth. Both the physics and the gait have to be settled.
+     * bandwidth. The physics, the gait and the animations all have to be settled.
+     *
+     * <p>A held bone does not make a model restless, and that is not an omission: a hold is an angle
+     * standing still, and the bone's own physics is suspended while it is in force, so a model whose
+     * only moving part was held really has stopped moving. What a <em>changed</em> hold produces is one
+     * pending emission, which {@link #hasPendingHold()} reports.
      */
     public boolean isAtRest() {
         return this.state.isAtRest()
-                && (this.locomotion == null || this.locomotion.isSettled());
+                && (this.locomotion == null || this.locomotion.isSettled())
+                && (this.animation == null || this.animation.isSettled());
+    }
+
+    /**
+     * Whether a hold has changed and the emission carrying it has not gone out yet.
+     *
+     * <p>Separate from {@link #isAtRest()} because the two answer different questions — "is anything
+     * moving" against "is anything owed to the client" — and the emission gate needs both. A diagnostic
+     * out here; the gate reads the field.
+     */
+    public boolean hasPendingHold() {
+        return this.holdsDirty;
     }
 
     /** How many steps have been taken. The cadence's phase, and a diagnostic. */

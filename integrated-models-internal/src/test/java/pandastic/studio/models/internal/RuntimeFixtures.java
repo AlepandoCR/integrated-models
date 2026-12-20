@@ -1,6 +1,8 @@
 package pandastic.studio.models.internal;
 
+import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.logger.slf4j.ComponentLogger;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Mob;
 import org.bukkit.Server;
@@ -116,8 +118,12 @@ final class RuntimeFixtures {
         final InputRuntime inputs = InputRuntime.create(
                 plugin(), logger(), SimulationClock.SYSTEM, configs::input, null);
 
+        // The runtime's own logger records; the input layer's above does not. Narrow on purpose: the
+        // only lines worth asserting are the capability reports, and they all come out of start().
+        final List<String> lines = new ArrayList<>();
+
         final ModelRuntime runtime = new ModelRuntime(
-                logger(),
+                recording(lines),
                 configs,
                 directory,
                 renderSettings,
@@ -145,6 +151,17 @@ final class RuntimeFixtures {
                     hosts.add(host);
                     return host;
                 },
+                // Refuses by name rather than handing out a double, and that is deliberate rather than a
+                // gap. Nothing this harness exercises can reach it: a boss host is resolved inside
+                // BossBinder.bind and by nothing else, so the constructor, start() and shutdown() — which
+                // is the whole of what these tests drive — never ask for one. The boss layer's own suite
+                // supplies a real double and drives every bind. If a test here ever does bind a boss, this
+                // fails by name on the line that needs changing instead of producing a host that records
+                // nothing.
+                creature -> {
+                    throw new AssertionError("RuntimeFixtures hands out no boss host: no test over this"
+                            + " harness binds a boss. Supply a real double on the line this threw from.");
+                },
                 // The offline check, against a bone list rather than the renderer's registry. Every bone
                 // of rig() is in it, so a bind fails here only if the runtime wired the validator wrong.
                 RigBindValidator.over(modelBoneNames(), renderSettings),
@@ -156,7 +173,7 @@ final class RuntimeFixtures {
                 // the view layer's own suite is where the decision and the gate are exercised.
                 ModelRuntime.ViewerSampling.none());
 
-        return new Harness(runtime, configs, scheduler, brains, anchors, worlds, hosts);
+        return new Harness(runtime, configs, scheduler, brains, anchors, worlds, hosts, lines);
     }
 
     /**
@@ -172,6 +189,7 @@ final class RuntimeFixtures {
      * @param anchors   every entity anchor handed out, in creation order
      * @param worlds    every world anchor handed out, in creation order
      * @param hosts     every vehicle host handed out, in creation order
+     * @param lines     the plain text of every line the runtime logged, in order
      */
     record Harness(
             @NotNull ModelRuntime runtime,
@@ -180,8 +198,27 @@ final class RuntimeFixtures {
             @NotNull RecordingBrains brains,
             @NotNull List<RecordingEntityAnchor> anchors,
             @NotNull List<RecordingWorldAnchor> worlds,
-            @NotNull List<RecordingVehicleHost> hosts
+            @NotNull List<RecordingVehicleHost> hosts,
+            @NotNull List<String> lines
     ) {
+
+        /**
+         * The one line the runtime logged that contains {@code fragment}.
+         *
+         * @param fragment what to look for
+         * @return that line
+         * @throws AssertionError if no line or more than one line contains it
+         */
+        @NotNull String oneLineContaining(@NotNull String fragment) {
+            final List<String> matches = this.lines.stream()
+                    .filter(line -> line.contains(fragment))
+                    .toList();
+            if (matches.size() != 1) {
+                throw new AssertionError("expected exactly one logged line containing \"" + fragment
+                        + "\" but found " + matches.size() + " among " + this.lines);
+            }
+            return matches.getFirst();
+        }
     }
 
     // ---------------------------------------------------------------- the rig
@@ -262,6 +299,10 @@ final class RuntimeFixtures {
                 new Class<?>[]{Plugin.class},
                 (proxy, method, arguments) -> switch (method.getName()) {
                     case "getServer" -> server;
+                    // A name, because the HUD element registry keys an owner by one: it deliberately
+                    // holds no Plugin reference, since one would pin that plugin's classloader for as
+                    // long as the entry lived.
+                    case "getName" -> "FakePlugin";
                     case "equals" -> proxy == arguments[0];
                     case "hashCode" -> System.identityHashCode(proxy);
                     case "toString" -> "FakePlugin";
@@ -275,20 +316,50 @@ final class RuntimeFixtures {
      * <p>Not {@code ComponentLogger.logger(name)}: that resolves an Adventure provider over SLF4J,
      * whose binding is the server's. A test source set has no binding, so the real factory would at
      * best write every lifecycle line to stderr and at worst depend on which jars happened to be on the
-     * classpath. The runtime's logging is one-line reporting with no decisions in it, so there is
-     * nothing here worth asserting — what matters is that building one needs no server.
+     * classpath. Most of the runtime's logging is one-line reporting with no decisions in it, so there
+     * is nothing in it worth asserting — what matters is that building one needs no server.
+     *
+     * <p>{@link #recording(List)} is the exception and the reason this one is still here: a <em>report</em>
+     * about a layer's capability has arithmetic and a branch in it and can therefore be wrong, where a
+     * dispatch note cannot be.
      */
     static @NotNull ComponentLogger logger() {
+        return recording(null);
+    }
+
+    /**
+     * A logger that appends the plain text of every line it is handed to {@code sink}.
+     *
+     * <p>Only the capability lines are worth capturing, and they are worth capturing for the reason
+     * CLAUDE.md records about {@code StatusSnapshot.KnownGap}: a line whose whole purpose is to be
+     * checked against is the worst possible place for a figure that has decayed, and the one time this
+     * project shipped such a line it printed the <em>inverse</em> of the truth. The launch line computes
+     * a figure from four configured values and branches on a fifth, so a mis-wired accessor would read
+     * as a server that forbids jumping — which is indistinguishable from an operator who meant it.
+     *
+     * @param sink where each line's plain text goes, or {@code null} to discard every line
+     * @return a logger over no binding and no server
+     */
+    static @NotNull ComponentLogger recording(@Nullable List<String> sink) {
         return (ComponentLogger) Proxy.newProxyInstance(
                 RuntimeFixtures.class.getClassLoader(),
                 new Class<?>[]{ComponentLogger.class},
                 (proxy, method, arguments) -> switch (method.getName()) {
                     case "equals" -> proxy == arguments[0];
                     case "hashCode" -> System.identityHashCode(proxy);
-                    case "toString", "getName" -> "DiscardingComponentLogger";
+                    case "toString", "getName" -> "RecordingComponentLogger";
                     // Every is*Enabled on the SLF4J surface. A proxy returning null for a primitive
                     // return type throws, so the booleans have to be answered explicitly.
-                    default -> method.getReturnType() == boolean.class ? Boolean.FALSE : null;
+                    default -> {
+                        // The Component overloads are the ones this plugin uses; the String overloads
+                        // of the same names are SLF4J's and are never called from here. Either way the
+                        // first argument is what carries the text, so one branch covers both.
+                        if (sink != null && arguments != null && arguments.length > 0
+                                && arguments[0] instanceof Component line) {
+                            sink.add(PlainTextComponentSerializer.plainText().serialize(line));
+                        }
+                        yield method.getReturnType() == boolean.class ? Boolean.FALSE : null;
+                    }
                 });
     }
 
@@ -368,6 +439,31 @@ final class RuntimeFixtures {
             Files.writeString(directory.resolve(file.fileName()), content.toString());
         } catch (final IOException failed) {
             throw new UncheckedIOException("Could not write the fixture " + file.fileName(), failed);
+        }
+    }
+
+    /**
+     * Writes one arbitrary YAML file into {@code directory}, creating it if it is not there.
+     *
+     * <p>Separate from {@link #write(Path, ConfigFile, String...)} because that one takes a
+     * {@link ConfigFile} and therefore can only write one of the enumerated configuration files. What a
+     * {@code rigs/} or {@code animations/} case needs is a file the enum knows nothing about, under a
+     * name the loader lists by.
+     *
+     * @param directory where it goes; created if absent
+     * @param fileName  the file's own name, extension included
+     * @param lines     the YAML lines
+     */
+    static void writeFile(@NotNull Path directory, @NotNull String fileName, String @NotNull ... lines) {
+        final StringBuilder content = new StringBuilder();
+        for (final String line : lines) {
+            content.append(line).append(System.lineSeparator());
+        }
+        try {
+            Files.createDirectories(directory);
+            Files.writeString(directory.resolve(fileName), content.toString());
+        } catch (final IOException failed) {
+            throw new UncheckedIOException("Could not write the fixture " + fileName, failed);
         }
     }
 

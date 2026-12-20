@@ -80,7 +80,8 @@ public final class PlayerInputControllerImpl implements PlayerInputController, I
      * Assembles the controller.
      *
      * @param settings          where the tuning, the limits and the fault policy come from
-     * @param clock             the monotonic clock staleness and repeat intervals are measured on
+     * @param clock             the monotonic clock a poll is stamped with and repeat intervals are
+     *                          measured on
      * @param regions           how a handler gets onto the thread that may touch the player
      * @param faults            where a handler's exception goes
      * @param capabilities      what the started capture sources between them can do
@@ -136,11 +137,13 @@ public final class PlayerInputControllerImpl implements PlayerInputController, I
 
         final InputSettings current = this.settings.current();
         final long now = this.clock.nanoTime();
-        final InputSnapshot snapshot = track.current(now, current.pulseVisibilityNanos());
 
-        // A client that goes away mid-key never sends the release, so the last state the server saw
-        // has that key held forever. Reporting it would drive a vehicle with nobody on it.
-        return snapshot.isStale(now, current.tuning().staleAfterNanos()) ? InputSnapshot.IDLE : snapshot;
+        // Restamped at the read, and nothing is discarded for being old. A held key publishes exactly
+        // once — when it goes down — so "how long since the last publication" is "how long since the
+        // input changed", which is not a measure of anything about the player. It was read as one until
+        // 2.0.0 and a rider holding two keys steadily went idle 1.5 s in. What ends a player's input is
+        // the player leaving or dying, both of which drop the track through forget(); see InputRuntime.
+        return track.current(now, current.pulseVisibilityNanos()).observedAt(now);
     }
 
     @Override
@@ -489,11 +492,17 @@ public final class PlayerInputControllerImpl implements PlayerInputController, I
         /**
          * Whether this delivery should reach the handler.
          *
-         * <p>Three cases, and the middle one is the reason this is not just {@code matched}: a held
-         * combination matches on every publication, which for a movement key is every client tick, so
-         * a handler bound to "sneak held" would run twenty times a second. The first match always
-         * dispatches; a continuing match dispatches at the configured repeat interval; a stopped match
-         * re-arms.
+         * <p>Three cases, and the middle one is the reason this is not just {@code matched}: a weak
+         * combination keeps matching across a whole run of publications — "sneak held" stays true while
+         * the player taps, jumps and turns — so a handler bound to it would run on every one of them.
+         * The first match always dispatches; a continuing match dispatches at the configured repeat
+         * interval; a stopped match re-arms.
+         *
+         * <p>Note what it is <em>not</em>: a timer. Every case here is reached from a publication, and a
+         * publication is a change of input, so a combination that keeps matching while nothing changes
+         * is dispatched once and not again until something does. A consumer that wants "fire every
+         * 250 ms for as long as this is held" is describing a poll, and should poll
+         * {@link #snapshot(java.util.UUID)} from its own step.
          */
         private boolean shouldDispatch(
                 @NotNull UUID playerId,

@@ -3,6 +3,9 @@ package pandastic.studio.models.internal.vehicle;
 import org.bukkit.entity.Player;
 import org.jetbrains.annotations.NotNull;
 import org.junit.jupiter.api.Test;
+import pandastic.studio.models.api.input.InputKey;
+import pandastic.studio.models.api.input.InputSnapshot;
+import pandastic.studio.models.api.input.InputState;
 import pandastic.studio.models.api.rig.Rig;
 import pandastic.studio.models.api.vehicle.BoardingOutcome;
 import pandastic.studio.models.api.vehicle.BoardingResult;
@@ -246,6 +249,75 @@ class VehicleSeatsTest {
     }
 
     @Test
+    void aRollCarriesTheSeatWithTheHullInsteadOfLeavingTheRiderBesideIt() {
+        // The defect. A locator sample arrives with the model's pitch and yaw already applied, because
+        // those two are the renderer's own whole-model rotation; the roll is ours, folded into the
+        // per-bone transforms inside the pose sink, where the renderer's position arithmetic cannot see
+        // it. So a banking vehicle rolled its hull and left every rider on the level axis.
+        //
+        // Ninety degrees rather than a plausible lean, so the arithmetic is exact: the saddle is one
+        // block up and half a block forward, and rolling a quarter turn right-side-down about the
+        // model's forward axis takes the block of height into a block of offset toward -X.
+        final FakeSeatLocators locators = VehicleFixtures.seatedLocators();
+        final VehicleSeats seats = seats(VehicleFixtures.seatedRig(), locators);
+        this.root.set(0D, 64.0D, 0D, 0F);
+        seats.mount(this.driver, VehicleSeats.ANY_SEAT, this.root, this.settings);
+        final FakeSeatCarrier carrier = this.host.onlyCarrier();
+
+        seats.follow(this.root, this.settings, 0F, 90F);
+
+        assertAll(
+                () -> assertEquals(1, carrier.moves()),
+                () -> assertEquals(-1.0D, carrier.x(), EPSILON,
+                        "the height became an offset to the model's right"),
+                // The trim is still the trim: 64 + 0 of locator height + a quarter of carrier offset.
+                () -> assertEquals(64.25D, carrier.y(), EPSILON),
+                () -> assertEquals(0.5D, carrier.z(), EPSILON, "the forward half block is on the axis")
+        );
+    }
+
+    @Test
+    void theRollTurnsAboutTheModelsForwardAxisAndNotTheWorldsZ() {
+        // Which is the half a naive fix gets wrong. The roll composes inside the renderer's own rotation,
+        // so what has to be applied to a world-axis sample is the roll conjugated through the heading —
+        // at a heading of ninety the same lean moves the seat along -Z, not -X.
+        final FakeSeatLocators locators = VehicleFixtures.seatedLocators();
+        final VehicleSeats seats = seats(VehicleFixtures.seatedRig(), locators);
+        this.root.set(0D, 64.0D, 0D, 90F);
+        seats.mount(this.driver, VehicleSeats.ANY_SEAT, this.root, this.settings);
+        final FakeSeatCarrier carrier = this.host.onlyCarrier();
+
+        seats.follow(this.root, this.settings, 0F, 90F);
+
+        assertAll(
+                () -> assertEquals(0D, carrier.x(), EPSILON),
+                () -> assertEquals(64.75D, carrier.y(), EPSILON),
+                () -> assertEquals(-1.0D, carrier.z(), EPSILON)
+        );
+    }
+
+    @Test
+    void aLevelModelFollowsExactlyAsItAlwaysDid() {
+        // The regression guard the roll has to earn: zero returns on the first comparison, so a vehicle
+        // with no terrain response pays nothing and lands on the identical position.
+        final FakeSeatLocators locators = VehicleFixtures.seatedLocators();
+        final VehicleSeats seats = seats(VehicleFixtures.seatedRig(), locators);
+        this.root.set(0D, 64.0D, 0D, 0F);
+        seats.mount(this.driver, VehicleSeats.ANY_SEAT, this.root, this.settings);
+        final FakeSeatCarrier carrier = this.host.onlyCarrier();
+
+        locators.moveLocator("saddle", 0D, 2D, 0.5D);
+        seats.follow(this.root, this.settings, 0F, 0F);
+
+        assertAll(
+                () -> assertEquals(1, carrier.moves()),
+                () -> assertEquals(0D, carrier.x(), EPSILON),
+                () -> assertEquals(66.25D, carrier.y(), EPSILON),
+                () -> assertEquals(0.5D, carrier.z(), EPSILON)
+        );
+    }
+
+    @Test
     void aMovementInsideTheDeadbandIsNotWritten() {
         // Without the floor, an idle clip costs a position packet per rider per tick for a displacement
         // nobody can resolve. The fixture's deadband is a tenth of a block.
@@ -388,6 +460,60 @@ class VehicleSeatsTest {
                 () -> assertNull(seats.driver()),
                 () -> assertEquals(0, seats.occupied())
         );
+    }
+
+    // ------------------------------------------------------------------ reading the input
+
+    @Test
+    void aRidersInputIsReadForAsLongAsTheyAreOnTheServer() {
+        // The half of the staleness replacement that lives here. A client sends its input only when it
+        // changes, so nothing may expire a held key on age — this reads the same held keys on every
+        // step, for as many steps as the test cares to take, which is what a rider holding a throttle
+        // down a straight actually does.
+        final VehicleSeats seats = seats(VehicleFixtures.seatedRig(), VehicleFixtures.seatedLocators());
+        seats.mount(this.driver, DRIVER_SEAT, this.root, this.settings);
+        final RiderInputSource held = holding(InputKey.FORWARD, InputKey.LEFT);
+
+        for (int step = 0; step < 200; step++) {
+            seats.readInputs(held);
+        }
+
+        final InputState state = seats.driverInput().state();
+        assertAll(
+                () -> assertTrue(state.isDown(InputKey.FORWARD)),
+                () -> assertTrue(state.isDown(InputKey.LEFT))
+        );
+    }
+
+    @Test
+    void aRiderWhoLeftTheServerIsReadAsIdleWhateverTheirInputSays() {
+        // And the hazard that half exists for, which no duration could have separated from the test
+        // above: a client that drops mid-key never sends the release, so the published input still has
+        // forward held. What says not to steer by it is the connection, asked on this thread, about
+        // this rider — not the age of their last packet.
+        final VehicleSeats seats = seats(VehicleFixtures.seatedRig(), VehicleFixtures.seatedLocators());
+        final Player departed = StubPlayer.offline("departed");
+        seats.mount(departed, DRIVER_SEAT, this.root, this.settings);
+
+        seats.readInputs(holding(InputKey.FORWARD, InputKey.LEFT));
+
+        assertAll(
+                () -> assertSame(InputSnapshot.IDLE, seats.driverInput(),
+                        "a departed rider asks for nothing"),
+                () -> assertSame(departed, seats.driver(),
+                        "the seat is still theirs until the follow pass gives it up, which is the half"
+                                + " that owns the carrier")
+        );
+    }
+
+    /** A source that reports {@code keys} held, with no history, for every rider and every step. */
+    private static @NotNull RiderInputSource holding(@NotNull InputKey @NotNull ... keys) {
+        int bits = 0;
+        for (final InputKey key : keys) {
+            bits |= key.mask();
+        }
+        final InputState state = InputState.ofBits(bits);
+        return rider -> InputSnapshot.ofFlags(state, state, 0L);
     }
 
     // ------------------------------------------------------------------ cleanup

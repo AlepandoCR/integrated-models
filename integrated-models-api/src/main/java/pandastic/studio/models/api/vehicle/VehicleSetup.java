@@ -6,8 +6,8 @@ import org.jetbrains.annotations.NotNull;
 import java.util.Objects;
 
 /**
- * The three things that are decided <em>per kind of vehicle</em> by the consumer: what it says, what
- * its seats' inputs do, and the one object that owns its behaviour.
+ * The four things that are decided <em>per kind of vehicle</em> by the consumer: what it says, what it
+ * shows its riders, what its seats' inputs do, and the one object that owns its behaviour.
  *
  * <h2>Why these travel together and why they are not on the profile</h2>
  * A {@link VehicleProfile} is numbers — speeds, rates, a control scheme — and is validated against the
@@ -34,8 +34,22 @@ import java.util.Objects;
  * controller afterwards, which extends the specific-before-general rule {@link VehicleControls} already
  * resolves its own bindings by.
  *
+ * <h2>Why the HUD is here and the elements on it are not</h2>
+ * {@link #hud()} is the <em>template</em>: which gauges this kind of vehicle shows and where. That is a
+ * statement about one kind of vehicle, so it belongs to whoever wrote it, exactly as the messages do —
+ * and it is also the gate, because a vehicle whose consumer supplied {@link VehicleHud#SILENT} shows
+ * nothing at all and costs nothing per step.
+ *
+ * <p>The individual elements a <em>third</em> plugin contributes are not here and could not be: a race
+ * plugin does not create the sled, so it has no setup to put anything on. Those go through the
+ * server-wide {@link VehicleHudRegistry} and land in the slots this template places. So the consumer
+ * keeps the layout and the third plugin supplies values — see {@link VehicleHudElement}.
+ *
  * @param messages   what this vehicle says to its riders. {@link VehicleMessages#defaults()} when the
  *                   consumer has no opinion
+ * @param hud        what this vehicle shows its riders on the action bar. {@link VehicleHud#SILENT} when
+ *                   the consumer has no opinion, which is the default and is what every vehicle built
+ *                   before this existed has
  * @param controls   what each seat's inputs do beyond the steering the rig declares.
  *                   {@link VehicleControls#NONE} when the consumer has no opinion
  * @param controller the one object that owns this kind of vehicle's behaviour.
@@ -44,6 +58,7 @@ import java.util.Objects;
  */
 public record VehicleSetup(
         @NotNull VehicleMessages messages,
+        @NotNull VehicleHud hud,
         @NotNull VehicleControls controls,
         @NotNull VehicleController controller
 ) {
@@ -63,6 +78,7 @@ public record VehicleSetup(
 
     public VehicleSetup {
         Objects.requireNonNull(messages, "messages");
+        Objects.requireNonNull(hud, "hud");
         Objects.requireNonNull(controls, "controls");
         Objects.requireNonNull(controller, "controller");
     }
@@ -83,6 +99,27 @@ public record VehicleSetup(
     }
 
     /**
+     * The shape this record had before {@link VehicleHud} existed: the same three arguments, in the same
+     * order.
+     *
+     * <p>Supplies {@link VehicleHud#SILENT}, which is the identity rather than a chosen default — a
+     * vehicle built before the HUD existed showed its riders nothing, because nothing could. So every
+     * call site written against the three-argument form keeps the behaviour it had, and a consumer that
+     * wants a HUD says so with {@link #withHud(VehicleHud)}.
+     *
+     * @param messages   what the vehicle says
+     * @param controls   what each seat's inputs do
+     * @param controller the object that owns this kind of vehicle's behaviour
+     */
+    public VehicleSetup(
+            @NotNull VehicleMessages messages,
+            @NotNull VehicleControls controls,
+            @NotNull VehicleController controller
+    ) {
+        this(messages, VehicleHud.SILENT, controls, controller);
+    }
+
+    /**
      * This setup with different messages.
      *
      * @param messages what the vehicle says
@@ -90,7 +127,22 @@ public record VehicleSetup(
      */
     @Contract(value = "_ -> new", pure = true)
     public @NotNull VehicleSetup withMessages(@NotNull VehicleMessages messages) {
-        return new VehicleSetup(messages, this.controls, this.controller);
+        return new VehicleSetup(messages, this.hud, this.controls, this.controller);
+    }
+
+    /**
+     * This setup with a different rider HUD.
+     *
+     * <p>{@link VehicleHud#of(VehicleHudTexts)} over a file of the consumer's own is the production form;
+     * {@link VehicleHud#defaults()} is this plugin's own wording for a consumer with no opinion about it;
+     * {@link VehicleHud#SILENT} is the way back to showing nothing.
+     *
+     * @param hud what the vehicle shows its riders
+     * @return the setup
+     */
+    @Contract(value = "_ -> new", pure = true)
+    public @NotNull VehicleSetup withHud(@NotNull VehicleHud hud) {
+        return new VehicleSetup(this.messages, hud, this.controls, this.controller);
     }
 
     /**
@@ -101,7 +153,7 @@ public record VehicleSetup(
      */
     @Contract(value = "_ -> new", pure = true)
     public @NotNull VehicleSetup withControls(@NotNull VehicleControls controls) {
-        return new VehicleSetup(this.messages, controls, this.controller);
+        return new VehicleSetup(this.messages, this.hud, controls, this.controller);
     }
 
     /**
@@ -117,7 +169,7 @@ public record VehicleSetup(
      */
     @Contract(value = "_ -> new", pure = true)
     public @NotNull VehicleSetup withController(@NotNull VehicleController controller) {
-        return new VehicleSetup(this.messages, this.controls, controller);
+        return new VehicleSetup(this.messages, this.hud, this.controls, controller);
     }
 
     /**
@@ -140,6 +192,22 @@ public record VehicleSetup(
     @Contract(value = "_ -> new", pure = true)
     public static @NotNull VehicleSetup controls(@NotNull VehicleControls controls) {
         return new VehicleSetup(VehicleMessages.defaults(), controls);
+    }
+
+    /**
+     * Only a rider HUD, with this plugin's own messages and no per-seat controls.
+     *
+     * <p>The form to expect for a vehicle whose consumer has written a template and nothing else — a
+     * racing sled, a locomotive — because the HUD is the one of these four a plugin can ship without
+     * writing any code beyond a file.
+     *
+     * @param hud what the vehicle shows its riders
+     * @return the setup
+     */
+    @Contract(value = "_ -> new", pure = true)
+    public static @NotNull VehicleSetup hud(@NotNull VehicleHud hud) {
+        return new VehicleSetup(VehicleMessages.defaults(), hud, VehicleControls.NONE,
+                VehicleController.NONE);
     }
 
     /**

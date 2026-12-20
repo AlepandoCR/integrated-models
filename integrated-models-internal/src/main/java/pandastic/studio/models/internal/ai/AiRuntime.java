@@ -5,6 +5,7 @@ import org.bukkit.plugin.Plugin;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import pandastic.studio.models.api.ai.CreatureAi;
+import pandastic.studio.models.internal.boss.BossPause;
 import pandastic.studio.models.internal.nms.NmsBridge;
 import pandastic.studio.models.internal.nms.NmsBridgeResolution;
 
@@ -134,6 +135,26 @@ public final class AiRuntime {
      */
     public @NotNull Optional<CreatureAi> creatureAi() {
         return Optional.ofNullable(this.creatureAi);
+    }
+
+    /**
+     * The AI half of a hold, as the boss layer's own seam asks for it.
+     *
+     * <p>One factory for the whole server, one {@link CreatureAiPause} per boss. It is published from here
+     * rather than assembled by the caller because the thing a hold has to find — the plan installed on a
+     * particular creature right now — is this object's own registry, and because a server with no adapter
+     * still has to be able to hold a creature still: the factory it answers then performs the structural
+     * half and nothing else, which is correct rather than degraded, because a server with no adapter has
+     * no plans to hold.
+     *
+     * <p>The alternative, refused: letting the boss layer build its own and reach in here for a controller.
+     * That would put the thread rules of a brain and of a sensor task in a package that does not own
+     * either, and the one thing a hold must not be is approximately right.
+     *
+     * @return the factory to wire in place of {@code BossPause.Factory.NONE}
+     */
+    public @NotNull BossPause.Factory bossPauses() {
+        return CreatureAiPause.factory(this.creatureAi);
     }
 
     /**

@@ -59,6 +59,28 @@ final class FakeAiHost implements AiHost {
     /** The last radius {@link #entitiesWithin} or {@link #playersWithin} was actually called with. */
     double lastScanRadius = Double.NaN;
 
+    /**
+     * Every rotation write, in order.
+     *
+     * <p>An assertion rather than a convenience, and the most important one in this fake. The platform's
+     * own look call turns a creature immediately whatever its tick is doing, so it is the one write a hold
+     * cannot stop by making the creature unaware — which means "a held creature does not turn" can only be
+     * proved by a substitute that records every such write and a test that asserts the list did not grow.
+     */
+    final List<AiPoint> looks = new ArrayList<>();
+
+    /** Every move command, in order, as a destination and the speed multiplier it was asked at. */
+    final List<String> moves = new ArrayList<>();
+
+    /** How many times the path was asked to stop. */
+    int stops;
+
+    /** Whether the creature has a path to stop, which is what {@link #stopMoving()} answers. */
+    boolean hasPath;
+
+    /** What {@link #moveTo} answers — a destination with no route to it is an ordinary {@code false}. */
+    boolean movable = true;
+
     private final UUID creatureId = UUID.randomUUID();
 
     /**
@@ -160,6 +182,28 @@ final class FakeAiHost implements AiHost {
     public List<Player> playersWithin(double radiusBlocks) {
         this.lastScanRadius = radiusBlocks;
         return this.players;
+    }
+
+    @Override
+    public boolean moveTo(AiPoint destination, double speedMultiplier) {
+        this.moves.add(destination + " at " + speedMultiplier);
+        this.hasPath = this.movable;
+        return this.movable;
+    }
+
+    @Override
+    public boolean stopMoving() {
+        this.stops++;
+        if (!this.hasPath) {
+            return false;
+        }
+        this.hasPath = false;
+        return true;
+    }
+
+    @Override
+    public void lookAt(AiPoint target) {
+        this.looks.add(target);
     }
 
     @Override

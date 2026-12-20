@@ -205,6 +205,34 @@ class VehicleSolverTest {
     }
 
     @Test
+    void theGroundedAnswerIsBitIdenticalWithOrWithoutTheAirborneParameter() {
+        // The regression this whole suite is the guard for, stated once and exactly. Every other
+        // assertion in this file reaches the solver through the four-argument form, so each of them is
+        // already a test that the grounded path did not move — but only if the delegate really is the
+        // identity, and that is the one claim none of them can make. Driven as a sequence rather than a
+        // step, because the thing a flipped default would break is the compounding.
+        final VehicleProfile car = VehicleFixtures.car();
+        final VehicleSteering[] script = {AHEAD, AHEAD, VehicleSteering.NEUTRAL, ASTERN, RIGHT, AHEAD};
+
+        VehicleState older = VehicleState.STOPPED;
+        VehicleState explicit = VehicleState.STOPPED;
+        for (final VehicleSteering steering : script) {
+            final VehicleMove viaOldForm = VehicleSolver.advance(older, steering, car, 1.5F);
+            final VehicleMove viaNewForm =
+                    VehicleSolver.advance(explicit, steering, car, 1.5F, 0F, false);
+            assertAll(
+                    () -> assertEquals(viaOldForm.deltaX(), viaNewForm.deltaX()),
+                    () -> assertEquals(viaOldForm.deltaY(), viaNewForm.deltaY()),
+                    () -> assertEquals(viaOldForm.deltaZ(), viaNewForm.deltaZ()),
+                    () -> assertEquals(viaOldForm.yawDegrees(), viaNewForm.yawDegrees()),
+                    () -> assertEquals(viaOldForm.next(), viaNewForm.next())
+            );
+            older = viaOldForm.next();
+            explicit = viaNewForm.next();
+        }
+    }
+
+    @Test
     void aSpeedInheritedFromAWiderProfileIsBroughtBackInsideTheEnvelope() {
         // The final clamp is a rail rather than a shaper: the only thing it catches is a state carried
         // over from a profile that has since been narrowed.

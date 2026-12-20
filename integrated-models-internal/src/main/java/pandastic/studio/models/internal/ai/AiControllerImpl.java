@@ -37,6 +37,10 @@ import java.util.function.Consumer;
  *
  * <h2>Teardown order: stop everything that can drive the creature, then release what it was driving</h2>
  * <ol>
+ *   <li><strong>Cancel the intent driver.</strong> First, because it is the only thing here that writes to
+ *       the creature itself rather than to its memories: left running it would read
+ *       {@link pandastic.studio.models.api.ai.AiIntent#NONE} for ever and stop the restored creature's own
+ *       path on every tick, which is a creature that cannot walk and nothing to point at.</li>
  *   <li><strong>Cancel the sensors.</strong> They are the only thing here that writes memories from
  *       outside the brain's own tick. A body already in flight is harmless — it writes this creature's
  *       memories and nothing reads them afterwards — so cancelling does not wait for one.</li>
@@ -63,8 +67,25 @@ import java.util.function.Consumer;
  * survives plugin disable — unlike one on the main scheduler, which is swept — and keeps running after
  * the plugin's classloader has been closed, failing on the first lazy class load after that: during
  * shutdown, pointing nowhere near the creature that leaked it.
+ *
+ * <h2>Holding a plan: two flags and one action, and why they are not one flag</h2>
+ * This controller is the {@link PlanPause} for its own creature. Everything a hold has to reach that lives
+ * <em>outside</em> the creature's own tick is here, because everything inside it is reached by making the
+ * creature unaware and that is somebody else's one field write:
+ *
+ * <ul>
+ *   <li>{@link #setSensorsPaused(boolean)} — a flag read on the first line of every sensor body.</li>
+ *   <li>{@link #setIntentPaused(boolean)} — a flag read on the first line of every intent-driver pass.</li>
+ *   <li>{@link #stopRunningBehaviours()} — a one-shot, because a behaviour's run is measured in game time
+ *       and one that was running when the hold began would otherwise be stopped on the first tick back
+ *       whatever its own continuation test said.</li>
+ * </ul>
+ *
+ * <p>The two flags live here rather than on the things they gate so that a hold taken <em>before</em> the
+ * thing exists is still in force when it arrives: the driver is started later than the install, reads the
+ * flag through a supplier, and therefore starts held if the creature was already held.
  */
-public final class AiControllerImpl implements AiController {
+public final class AiControllerImpl implements AiController, PlanPause {
 
     private final @NotNull UUID uniqueIdentifier = UUID.randomUUID();
 
@@ -100,6 +121,32 @@ public final class AiControllerImpl implements AiController {
     private volatile boolean installed;
 
     /**
+     * Whether this plan's sensors are held.
+     *
+     * <p>Volatile because it is written from whichever thread took the hold — a dialog callback, most
+     * plausibly — and read on the thread each sensor body runs on. One read beside the installed gate.
+     */
+    private volatile boolean sensorsPaused;
+
+    /** Whether the intent driver is held. Volatile for {@link #sensorsPaused}'s reason. */
+    private volatile boolean intentPaused;
+
+    /**
+     * The engine's own driver for this creature, built here and scheduled only when asked.
+     *
+     * <p>Built eagerly and started lazily, which costs one small object per installation and buys the
+     * property that matters: the driver holds no plan reference of its own, so it cannot outlive this
+     * controller, and it reads the hold through this controller's own flag, so it starts held if the
+     * creature was already held.
+     *
+     * <p>Deliberately <strong>not</strong> started by {@link #startSensors()}. A consumer that already
+     * runs its own driver — which every consumer has so far been told to write — would then have two
+     * writers of one rotation with no rule for which wins, and this layer cannot detect that. Starting it
+     * is therefore an explicit instruction; see {@link #driveIntent()}.
+     */
+    private final @NotNull IntentDriver intentDriver;
+
+    /**
      * @param plan         what was installed
      * @param host         the creature and the thread rules around it
      * @param installation the live brain, already installed
@@ -128,6 +175,10 @@ public final class AiControllerImpl implements AiController {
         this.faults = Objects.requireNonNull(faults, "faults");
         this.onStopped = Objects.requireNonNull(onStopped, "onStopped");
         this.creatureId = host.creatureId();
+        // Last, so every field the driver's suppliers reach is assigned before one of them could be read.
+        // None of them is read here — the driver schedules nothing until driveIntent() asks it to.
+        this.intentDriver = new IntentDriver(host, this.intents::current, () -> this.intentPaused,
+                () -> this.installed);
     }
 
     /**
@@ -207,6 +258,70 @@ public final class AiControllerImpl implements AiController {
     }
 
     @Override
+    public void setSensorsPaused(boolean paused) {
+        this.sensorsPaused = paused;
+    }
+
+    @Override
+    public boolean areSensorsPaused() {
+        return this.sensorsPaused;
+    }
+
+    @Override
+    public void setIntentPaused(boolean paused) {
+        this.intentPaused = paused;
+    }
+
+    /** Whether the engine's own intent driver is held. See {@link #setIntentPaused(boolean)}. */
+    public boolean isIntentPaused() {
+        return this.intentPaused;
+    }
+
+    @Override
+    public void stopRunningBehaviours() {
+        if (!this.installed) {
+            // A controller that has torn down has no brain of ours left to stop anything in, and the
+            // installation's own latch would refuse anyway. Gated here so that a hold taken against a
+            // creature that died a moment ago is a no-op rather than a thrown exception out of a
+            // scheduler, which is the common race for a hold: the dialog closes after the fight ends.
+            return;
+        }
+        this.installation.stopRunningBehaviours();
+    }
+
+    /**
+     * Starts the engine's own intent driver on this creature.
+     *
+     * <p>Explicit, and that is the whole decision: applying an intent is a <em>write to the creature</em>,
+     * and a consumer that already writes it — which every consumer was previously told to do — would make
+     * this the second writer of one rotation with no rule for which wins. So nothing starts it implicitly,
+     * and the caller is whatever has decided it owns the creature's movement. Published on
+     * {@link AiController} precisely so that a consumer which does own it has something to call other than a
+     * driver of its own; see {@link IntentDriver} for why a hold cannot be proved otherwise.
+     *
+     * <p>The latch is read here rather than left to the driver because the two are different facts: the
+     * driver's own single-use flag says "this driver has been cancelled", and this one says "the plan behind
+     * it is gone", which is the answer a caller asked the question of a controller wants.
+     *
+     * <p>Must run on the thread that owns the creature. Idempotent.
+     *
+     * @return whether the driver is now running; {@code false} for a creature that has already gone or a
+     *         plan that has already been uninstalled
+     */
+    @Override
+    public synchronized boolean driveIntent() {
+        if (this.stopped) {
+            return false;
+        }
+        return this.intentDriver.start();
+    }
+
+    @Override
+    public boolean isIntentDriven() {
+        return this.intentDriver.isRunning();
+    }
+
+    @Override
     public void uninstall() {
         stop(false);
     }
@@ -224,7 +339,9 @@ public final class AiControllerImpl implements AiController {
     @Override
     public @NotNull String toString() {
         return "AiController[" + this.plan.getName() + " on " + this.host.describe()
-                + ", installed=" + this.installed + "]";
+                + ", installed=" + this.installed
+                + (this.sensorsPaused ? ", sensors held" : "")
+                + (this.intentPaused ? ", intent held" : "") + "]";
     }
 
     /**
@@ -241,8 +358,14 @@ public final class AiControllerImpl implements AiController {
      * through would make the containment conditional on which supertype the failure happened to have.
      */
     private void runSensor(@NotNull AiSensor sensor) {
-        if (!this.installed) {
-            // The task's own gate: a body dispatched before the teardown but running after it.
+        if (!this.installed || this.sensorsPaused) {
+            // Two gates, read in one line, and the second is the whole of the sensor half of a hold. The
+            // first is the task's own: a body dispatched before the teardown but running after it. The
+            // second is a creature that is being held still — a sensor runs on the creature's scheduler
+            // rather than inside the creature's tick, so nothing that stops the tick reaches it, and a
+            // held creature would otherwise keep running box queries and resume having chosen a target
+            // while it was frozen. Neither counts as a run: the fault sink is told nothing either way,
+            // because the throttle is about a body that failed rather than a body that was not called.
             return;
         }
         try {
@@ -298,8 +421,14 @@ public final class AiControllerImpl implements AiController {
         this.stopped = true;
         this.installed = false;
 
-        // 1. The sensors. Cancelled before anything else, because they are the only thing here that
-        //    writes memories from outside the brain's own tick.
+        // 0. The intent driver. First, because it is the only thing here that writes to the creature
+        //    itself — its position and its rotation — rather than to the creature's memories. A driver
+        //    left running past the teardown would read AiIntent.NONE for ever and stop the restored
+        //    creature's own path every tick, which is a creature that cannot walk and nothing to point at.
+        this.intentDriver.stop();
+
+        // 1. The sensors. Cancelled before anything else that writes memories, because they are the only
+        //    thing here that writes them from outside the brain's own tick.
         for (final AiTask task : this.sensorTasks) {
             task.cancel();
         }

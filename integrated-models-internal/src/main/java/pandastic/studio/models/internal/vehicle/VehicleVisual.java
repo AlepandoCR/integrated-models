@@ -65,14 +65,19 @@ public interface VehicleVisual {
      * <h2>Why there is a per-step method here after all, and why it is not a second writer</h2>
      * The class note above refuses a per-step <em>pose</em> method, and this is not one. A pose is a
      * per-bone rotation written through {@link pandastic.studio.models.api.render.PoseSink}, and the
-     * binding layer's sampler is its single writer. This is the <em>whole-model</em> rotation, which the
-     * renderer applies to the model's displays outside their transformations — a different operation
-     * reaching the client through different fields of a different packet. Nothing else in a vehicle's
-     * lifetime writes it, so the control step is its only writer and there is no interleaving to reason
-     * about.
+     * binding layer's sampler is its single writer. This is the <em>whole-model</em> rotation: an
+     * attitude, decided by this layer, that no other part of a vehicle's lifetime writes. So the control
+     * step is its only writer and there is no interleaving to reason about.
      *
-     * <p>Which also means the rig invariant is untouched: no bone leaves its pivot, because no bone is
-     * addressed at all.
+     * <p>The rig invariant is untouched, and that needs saying rather than assuming, because the three
+     * components do not all leave through the same call on the shipped backend. The pitch and the yaw
+     * become the displays' own orientation, outside their transformations, and address no bone at all.
+     * The roll has no field there to travel in, so it is folded into the transforms the pose sink is
+     * already sending — as one rigid rotation applied equally to every bone about the model origin. That
+     * moves no bone off its pivot either: a rigid rotation preserves every parent-child offset exactly,
+     * which is precisely what the invariant protects. What it is not is a pose, and it does not enter one
+     * — there is still a single writer into the {@link pandastic.studio.models.api.pose.Pose}, and it is
+     * still the binding layer's sampler.
      *
      * <h2>The yaw has to be supplied, and that is not redundant</h2>
      * It looks redundant, because the control step has just written the same heading to the root entity.
@@ -91,11 +96,13 @@ public interface VehicleVisual {
      * @param pitchDegrees how far to pitch the model, in the sign the server measures pitch in: negative
      *                     is nose up
      * @param yawDegrees   the heading, which is the vehicle's own
-     * @param rollDegrees  how far to roll the model, positive with its right side down. Accepted even by
-     *                     a backend that cannot express it: a bank that cannot be shown is a model that
-     *                     renders upright, and refusing the whole rotation over it would cost the pitch
-     *                     and the heading too. See {@link RiggedVehicleVisual} for what the shipped
-     *                     backend does with it and why
+     * @param rollDegrees  how far to roll the model, positive with its right side down. It does not
+     *                     travel with the other two: the renderer's own whole-model rotation has two
+     *                     components, so the shipped backend folds the roll into the per-bone
+     *                     quaternions it writes itself. Still accepted by a backend that cannot express
+     *                     it — a bank that cannot be shown is a model that renders upright, and refusing
+     *                     the whole rotation over it would cost the pitch and the heading too. See
+     *                     {@link RiggedVehicleVisual} for how the shipped backend routes it
      */
     default void setBodyRotation(float pitchDegrees, float yawDegrees, float rollDegrees) {
         // A vehicle with no model has nothing to rotate.

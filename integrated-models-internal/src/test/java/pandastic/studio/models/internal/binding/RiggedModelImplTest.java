@@ -5,6 +5,7 @@ import pandastic.studio.models.api.binding.BindingOptions;
 import pandastic.studio.models.api.physics.DriverBounds;
 import pandastic.studio.models.api.physics.PhysicsDriver;
 import pandastic.studio.models.api.rig.Rig;
+import pandastic.studio.models.internal.render.RollableModel;
 import pandastic.studio.models.internal.sim.DriverSampler;
 import pandastic.studio.models.internal.sim.ModelSimulation;
 import pandastic.studio.models.internal.sim.SimulationLogger;
@@ -750,6 +751,252 @@ class RiggedModelImplTest {
                 () -> assertNotEquals(first.getUniqueIdentifier(), second.getUniqueIdentifier()),
                 () -> assertSame(this.rig, first.getRig()),
                 () -> assertSame(this.anchor, first.anchor()));
+    }
+
+    // ------------------------------------------------------------------ the roll capability
+
+    @Test
+    void aBoundModelCarriesTheRollToTheSinkRatherThanToTheRenderersRotation() {
+        // The whole point of the capability: the renderer's own whole-model rotation is a two-component
+        // record, so a roll written there is dropped. It has to reach the sink, which writes quaternions.
+        final RiggedModelImpl model = model();
+        model.spawn();
+
+        model.setBodyRoll(12.5F);
+
+        assertAll(
+                () -> assertTrue(model instanceof RollableModel,
+                        "a bound rig is the one shape of model that can roll, so it must say so"),
+                () -> assertNotNull(this.anchor.rendering()),
+                () -> assertEquals(12.5F, this.anchor.rendering().rollDegrees()),
+                () -> assertEquals(1, this.anchor.rendering().rollCount()));
+    }
+
+    @Test
+    void aNonFiniteRollIsRefusedOnTheCallersOwnThread() {
+        // Refused here rather than only at the far end, because the far end may be a deferred control
+        // call the caller is no longer watching — and a NaN in a quaternion reaches the client as a bone
+        // that vanishes or swallows the screen.
+        final RiggedModelImpl model = model();
+        model.spawn();
+
+        assertAll(
+                () -> assertThrows(IllegalArgumentException.class,
+                        () -> model.setBodyRoll(Float.NaN)),
+                () -> assertThrows(IllegalArgumentException.class,
+                        () -> model.setBodyRoll(Float.POSITIVE_INFINITY)),
+                () -> assertEquals(0, this.anchor.rendering().rollCount(),
+                        "and nothing reached the sink"));
+    }
+
+    @Test
+    void aRollOnAnUnspawnedModelIsAcceptedAndDoesNothing() {
+        // Same contract as every other appearance call: a handle that is not in the world yet swallows
+        // it rather than throwing, because a caller cannot usefully order the two.
+        final RiggedModelImpl model = model();
+
+        model.setBodyRoll(12.5F);
+
+        assertNull(this.anchor.rendering(), "nothing was opened, so there was nothing to roll");
+    }
+
+    @Test
+    void aRollFromAnotherThreadIsDeferredToTheOwningThread() {
+        // The sink's own write is thread-free, but the route to it goes through the binding's control
+        // call, which is the one place that knows whether this thread owns the anchor.
+        final RiggedModelImpl model = model();
+        model.spawn();
+        this.anchor.owned(false);
+
+        model.setBodyRoll(-8F);
+
+        assertAll(
+                () -> assertEquals(0, this.anchor.rendering().rollCount(),
+                        "it must not be applied from a thread that does not own the anchor"),
+                () -> assertEquals(1, this.anchor.pendingSubmissions()));
+
+        this.anchor.runSubmitted();
+        assertEquals(-8F, this.anchor.rendering().rollDegrees());
+    }
+
+    // ------------------------------------------------------------------ the glow channel
+
+    @Test
+    void turningGlowOffReachesTheBindingAsOffRatherThanAsACall() {
+        // The engine's half of a report that an outline never comes off. It was answered by reading the
+        // chain — setGlow -> control -> RenderBinding.setGlow -> TrackerUpdateAction.glow(false), with
+        // Glow.FALSE a first-class assignment rather than an undo — and an audit is not a test. Nothing
+        // in the suite could have contradicted it, because every double recorded that setGlow happened
+        // and discarded the boolean it happened with.
+        final RiggedModelImpl model = model();
+        model.spawn();
+
+        model.setGlow(true);
+        assertEquals(Boolean.TRUE, this.anchor.rendering().glow());
+
+        model.setGlow(false);
+
+        assertAll(
+                () -> assertEquals(Boolean.FALSE, this.anchor.rendering().glow(),
+                        "a glow-off must arrive at the renderer seam as off"),
+                () -> assertNull(this.anchor.rendering().visible(),
+                        "and nothing else may have been written: a glow is not a visibility"),
+                () -> assertNull(this.anchor.rendering().glint()));
+    }
+
+    @Test
+    void turningOneBonesGlowOffCarriesTheBoneAndTheValue() {
+        // A controller's stall lamp is four per-bone calls, and both arguments have to survive: a bone
+        // name that fell back to the model root would light the whole aeroplane, and a dropped boolean
+        // would leave the lamp on with nothing able to turn it off.
+        final RiggedModelImpl model = model();
+        model.spawn();
+
+        model.setBoneGlow("hair", true);
+        model.setBoneGlow("hair", false);
+
+        assertAll(
+                () -> assertEquals("hair", this.anchor.rendering().bone()),
+                () -> assertEquals(Boolean.FALSE, this.anchor.rendering().boneGlow()));
+    }
+
+    @Test
+    void aGlowOffFromAnotherThreadIsDeferredRatherThanDropped() {
+        // Same route the roll takes, and the same reason it has to be the control hop: a per-bone update
+        // is renderer state belonging to an entity, so it may only be applied from the thread that owns
+        // that entity. Deferred and dropped look identical to a consumer, so the two are separated here.
+        final RiggedModelImpl model = model();
+        model.spawn();
+        this.anchor.owned(false);
+
+        model.setBoneGlow("hair", false);
+
+        assertAll(
+                () -> assertNull(this.anchor.rendering().boneGlow(),
+                        "it must not be applied off the owning thread"),
+                () -> assertEquals(1, this.anchor.pendingSubmissions()));
+
+        this.anchor.runSubmitted();
+
+        assertAll(
+                () -> assertEquals(Boolean.FALSE, this.anchor.rendering().boneGlow()),
+                () -> assertEquals("hair", this.anchor.rendering().bone()));
+    }
+
+    @Test
+    void aGlowOffOnAStoppedModelIsSwallowedRatherThanReachingAReleasedTracker() {
+        // Model's documented rule for an operation a model cannot currently express, and the half that
+        // matters here is that it does not reach the binding: the tracker is released, and writing a
+        // display field through a released one is the failure the detach-then-close ordering exists for.
+        final RiggedModelImpl model = model();
+        model.spawn();
+        model.despawn();
+
+        model.setGlow(false);
+        model.setBoneGlow("hair", false);
+
+        assertAll(
+                () -> assertNull(this.anchor.rendering().glow()),
+                () -> assertNull(this.anchor.rendering().boneGlow()));
+    }
+
+    // ------------------------------------------------------------------ held bone rotations
+
+    @Test
+    void aHeldBoneIsPublishedToTheSimulationRatherThanToTheRenderer() {
+        // The one appearance call that does NOT go through the control hop, and the reason is worth
+        // pinning: it reaches the pose, not the renderer, so it needs no owning thread and no deferral.
+        final RiggedModelImpl model = model();
+        model.spawn();
+        this.anchor.owned(false);
+
+        assertAll(
+                () -> assertTrue(model.holdBoneRotation("hair", 0F, 12F, 0F)),
+                () -> assertEquals(0, this.anchor.pendingSubmissions(),
+                        "a hold must not be deferred to the anchor's thread: it touches no world state"),
+                () -> assertEquals(1, model.holds().count()),
+                () -> assertTrue(model.isBoneRotationHeld("hair")),
+                () -> assertTrue(model.holds().isHeld(this.rig.indexOf("hair").orElseThrow())));
+    }
+
+    @Test
+    void aBoneTheRigDoesNotDeclareIsDeclinedRatherThanThrown() {
+        final RiggedModelImpl model = model();
+        model.spawn();
+
+        assertAll(
+                () -> assertFalse(model.holdBoneRotation("cape", 0F, 12F, 0F),
+                        "the model has a cape but this rig does not name it, so there is nothing to turn"),
+                () -> assertFalse(model.isBoneRotationHeld("cape")),
+                () -> assertFalse(model.releaseBoneRotation("cape")),
+                () -> assertEquals(0, model.holds().count()));
+    }
+
+    @Test
+    void boneNamesAreMatchedTheWayTheRigMatchesThem() {
+        final RiggedModelImpl model = model();
+        model.spawn();
+
+        assertAll(
+                () -> assertTrue(model.holdBoneRotation("HAIR", 0F, 12F, 0F)),
+                () -> assertTrue(model.isBoneRotationHeld("Hair")),
+                () -> assertEquals(1, model.holds().count(), "one bone, however it was spelled"));
+    }
+
+    @Test
+    void aNonFiniteHeldAngleIsRefusedOnTheCallersOwnThread() {
+        final RiggedModelImpl model = model();
+        model.spawn();
+
+        assertAll(
+                () -> assertThrows(IllegalArgumentException.class,
+                        () -> model.holdBoneRotation("hair", Float.NaN, 0F, 0F)),
+                () -> assertThrows(IllegalArgumentException.class,
+                        () -> model.holdBoneRotation("hair", 0F, Float.POSITIVE_INFINITY, 0F)),
+                () -> assertEquals(0, model.holds().count(), "and nothing was published"));
+    }
+
+    @Test
+    void aHoldSetBeforeTheSpawnIsInForceOnTheFirstStep() {
+        // The holder belongs to the model rather than to its simulation, so "bind, configure, spawn" —
+        // which is the order a deferred spawn invites — does not lose the commanded angle.
+        final RiggedModelImpl model = model();
+
+        assertTrue(model.holdBoneRotation("hair", 0F, 12F, 0F));
+        model.spawn();
+
+        final ModelSimulation simulation = model.simulation();
+        assertNotNull(simulation);
+        assertSame(model.holds(), simulation.holds(),
+                "the simulation has to read the holder the hold was published into");
+    }
+
+    @Test
+    void aHoldOnAStoppedModelIsDeclinedButAReleaseIsNot() {
+        final RiggedModelImpl model = model();
+        model.spawn();
+        assertTrue(model.holdBoneRotation("hair", 0F, 12F, 0F));
+        model.despawn();
+
+        assertAll(
+                () -> assertFalse(model.holdBoneRotation("hair", 0F, 20F, 0F),
+                        "a hold nothing will ever read must answer false rather than lie"),
+                // Letting go has to work from anywhere at any time.
+                () -> assertTrue(model.releaseBoneRotation("hair")),
+                () -> assertEquals(0, model.holds().count()));
+    }
+
+    @Test
+    void releasingEverythingIsOneCallAndReportsWhatItLetGo() {
+        final RiggedModelImpl model = model();
+        model.spawn();
+        model.holdBoneRotation("body", 0F, 5F, 0F);
+        model.holdBoneRotation("hair", 0F, 12F, 0F);
+
+        assertAll(
+                () -> assertEquals(2, model.releaseAllBoneRotations()),
+                () -> assertEquals(0, model.releaseAllBoneRotations()),
+                () -> assertFalse(model.isBoneRotationHeld("hair")));
     }
 
     @Test

@@ -5,6 +5,8 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -65,6 +67,49 @@ class VehicleStateTest {
                 () -> assertEquals(0.5F, turned.forwardSpeedBlocksPerTick()),
                 () -> assertEquals(-0.25F, turned.strafeSpeedBlocksPerTick()),
                 () -> assertEquals(90F, turned.yawDegrees())
+        );
+    }
+
+    @Test
+    void theThreeArgumentFormIsNotDrifting() {
+        // The compatibility shape, and the one every caller written before the drift existed uses.
+        assertAll(
+                () -> assertSame(TurnSide.NONE, new VehicleState(0.5F, 0F, 90F).driftSide()),
+                () -> assertFalse(new VehicleState(0.5F, 0F, 90F).isDrifting()),
+                () -> assertSame(TurnSide.NONE, VehicleState.STOPPED.driftSide()),
+                () -> assertFalse(VehicleState.STOPPED.isDrifting()),
+                () -> assertThrows(NullPointerException.class,
+                        () -> new VehicleState(0F, 0F, 0F, null))
+        );
+    }
+
+    @Test
+    void withYawKeepsTheDriftSide() {
+        // A heading corrected by a teleport or a resynchronisation has not ended the drift, and dropping
+        // the side here would unload the model's lean for exactly one step.
+        final VehicleState drifting = new VehicleState(0.5F, 0F, 0F, TurnSide.LEFT);
+
+        assertSame(TurnSide.LEFT, drifting.withYaw(137F).driftSide());
+    }
+
+    @Test
+    void restIgnoresTheDriftSide() {
+        // A vehicle that has stopped is not cornering however its keys are held, so the side is not part
+        // of the question the rest threshold answers.
+        assertTrue(new VehicleState(0F, 0F, 0F, TurnSide.RIGHT).isAtRest(0.001F));
+    }
+
+    @Test
+    void twoStatesDifferingOnlyInTheSideAreNotEqual() {
+        // The side is a component, so it is part of the generated equality — which is what lets the
+        // terrain layer detect a flip by comparing the previous state's side with the current one's.
+        assertAll(
+                () -> assertNotEquals(new VehicleState(0.5F, 0F, 90F, TurnSide.LEFT),
+                        new VehicleState(0.5F, 0F, 90F, TurnSide.RIGHT)),
+                () -> assertNotEquals(new VehicleState(0.5F, 0F, 90F, TurnSide.NONE),
+                        new VehicleState(0.5F, 0F, 90F, TurnSide.RIGHT)),
+                () -> assertEquals(new VehicleState(0.5F, 0F, 90F, TurnSide.RIGHT),
+                        new VehicleState(0.5F, 0F, 90F, TurnSide.RIGHT))
         );
     }
 }

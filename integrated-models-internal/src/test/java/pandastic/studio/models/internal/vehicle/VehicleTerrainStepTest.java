@@ -116,6 +116,42 @@ class VehicleTerrainStepTest {
     }
 
     @Test
+    void aClimbIsMadeUpWhenTheRootsOwnPhysicsPullsItBackDown() {
+        // The defect this layer was reported for, at the level a server sees it. A displacement handed to
+        // the in-place move is a translation and not a velocity, and the root entity keeps its own
+        // physics — so we are not the only writer of its y. An armour-stand root falls about 0.078 blocks
+        // on the first tick of a climb and more on each one after, because the velocity it falls at keeps
+        // growing. Open loop, a block spread over four ticks of a quarter each netted about a quarter of
+        // a block in total: the vehicle never cleared the step, bobbed at the face of it, and re-armed
+        // for ever. In water, where the same fall is a fortieth of the size, the identical arithmetic
+        // climbed the block — which is exactly how the owner described it.
+        this.host.at(0D, GROUND_Y, 0D, 0F).terrain(GROUND_Y, GROUND_Y + 1.0D);
+        primed(terrain());
+
+        // Four ticks of an armour stand's own gravity, accumulating the way a falling velocity does.
+        final double[] falls = {0.0784D, 0.1553D, 0.2307D, 0.3045D};
+        double y = GROUND_Y;
+        for (int tick = 0; tick < falls.length - 1; tick++) {
+            this.clock.advanceTicks(1);
+            this.host.runOnce();
+            y = this.host.y() - falls[tick];
+            this.host.at(this.host.x(), y, this.host.z(), 0F);
+        }
+        this.clock.advanceTicks(1);
+        this.host.runOnce();
+
+        final double openLoop = GROUND_Y + 1.0D - (falls[0] + falls[1] + falls[2]);
+        assertAll(
+                () -> assertEquals(GROUND_Y + 1.0D, this.host.y(), EPSILON,
+                        "the step that finishes the climb leaves the vehicle a whole block up, having"
+                                + " made up every tick the root's own physics took away"),
+                () -> assertTrue(this.host.y() > openLoop,
+                        () -> "open loop the same four quarter-block writes would have left it at about "
+                                + openLoop + ", short of the step by every tick of fall")
+        );
+    }
+
+    @Test
     void aVehicleWithNothingToDoButClimbIsNotJudgedIdle() {
         // The ordering inside the plan: the rise is folded into the move before its kind is taken, so a
         // parked vehicle climbing onto a block has a local displacement rather than nothing at all.

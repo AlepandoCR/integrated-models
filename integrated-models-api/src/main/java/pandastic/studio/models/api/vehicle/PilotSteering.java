@@ -43,6 +43,13 @@ import java.util.Objects;
  * stalled server automatically. An arrival radius configured in a file would be a second statement of the
  * same quantity that could disagree with the first.
  *
+ * <p>Which is also why every one of those reads takes the rate <strong>in force</strong> rather than the
+ * profile's nominal figure: the turn rate at the speed the vehicle is doing, the acceleration at the heat
+ * its furnace is at, and the boosted top speed at that heat. A dead band computed from a rate the vehicle
+ * cannot achieve is a vehicle that oscillates about its bearing; one computed from a rate below what it
+ * achieves is a vehicle that overshoots every target. Both are worse than the behaviour before those
+ * terms existed, which is the whole reason this is four reads and not one.
+ *
  * <h2>Braking distance is the aim, not the distance left</h2>
  * The decision is not "am I near the target" but "where do I end up if I stop asking now". A vehicle
  * travelling at {@code v} needs {@code v² / (2·braking)} blocks to arrest — the closed form of the
@@ -72,6 +79,13 @@ import java.util.Objects;
  * the layer already gives: sneak dismounts a rider on the same tick the server sees it, and jump is
  * carried rather than consumed because vertical motion belongs to the root entity's own physics. A pilot
  * therefore cannot ask a {@link VehicleKind#FLYER} to change altitude — see {@link VehiclePilot}.
+ *
+ * <p><strong>And so an AI pilot cannot drift</strong>, which is a decision rather than a consequence
+ * nobody noticed. Jump is the drift control on a profile that {@link VehicleProfile#drifts()}, and this
+ * class never presses it; the alternative — pressing it whenever a turn is being steered — would have
+ * every AI vehicle take every corner sideways, because the pursuit below has no notion of a racing line
+ * and therefore nothing to decide <em>which</em> corner is worth a drift. A consumer that wants one
+ * writes its own {@link AiPilot} and returns an intent with the bit set.
  */
 public final class PilotSteering {
 
@@ -127,10 +141,17 @@ public final class PilotSteering {
         final double ahead = -deltaX * sin + deltaZ * cos;
         final double leftward = deltaX * cos + deltaZ * sin;
 
+        // Unscaled, and that is the rate in force rather than an omission: the motor multiplies the
+        // ACCELERATION only, so a hot vehicle stops in exactly the distance a cold one does. See
+        // MotorResponse#heatTorqueMultiplier for why braking stays cold.
         final float braking = profile.brakingBlocksPerTickSquared();
-        // What one step of full input covers. The dead band for every distance comparison below; see the
-        // class note for why it is derived rather than configured.
-        final double authority = (double) profile.accelerationBlocksPerTickSquared() * ticks * ticks;
+        // What one step of full input covers, at the acceleration IN FORCE — the furnace included. A
+        // pilot whose dead band was computed from the cold rate would hold the throttle through a gap a
+        // hot vehicle covers in one step, so it would overshoot every target by the difference and
+        // oscillate about it; left unscaled an AI drives measurably worse the hotter it gets, which is a
+        // regression rather than a missing feature.
+        final double authority = (double) profile.accelerationBlocksPerTickSquared()
+                * (double) profile.motor().torqueFactor(state.heat()) * ticks * ticks;
 
         final int throttle = axis(ahead, state.forwardSpeedBlocksPerTick(), braking, authority,
                 profile.maxReverseSpeedBlocksPerTick() > 0F);
@@ -145,7 +166,14 @@ public final class PilotSteering {
         if (turning && aimable && profile.turnRateDegreesPerTick() > 0F) {
             final float desired = (float) Math.toDegrees(Math.atan2(-deltaX, deltaZ));
             final float error = VehicleState.normaliseDegrees(desired - context.headingDegrees());
-            final float turnAuthority = profile.turnRateDegreesPerTick() * ticks;
+            // The rate IN FORCE at the speed the vehicle is actually doing, not the profile's nominal
+            // one. This is the read that matters most: the dead band exists because holding a turn key
+            // while the heading error is smaller than one step's turn ends the step with a LARGER error,
+            // so a pilot that overestimated its own turn rate oscillates about its bearing for ever —
+            // and a speed-sensitive profile overestimates by exactly its authority at speed. Never
+            // drifting, because this class never presses jump; see the class note.
+            final float turnAuthority = profile.turnRateDegreesPerTick(
+                    state.forwardSpeedBlocksPerTick(), false) * ticks;
             if (error > turnAuthority) {
                 // Positive error wants a larger yaw, which is the way yaw grows, which is the right key.
                 turnKey = 1;
@@ -168,7 +196,7 @@ public final class PilotSteering {
                 // Jump and sneak are never asked for; see the class note.
                 false,
                 false,
-                boosting(throttle, turnKey, ahead, profile, braking, authority));
+                boosting(throttle, turnKey, ahead, profile, state.heat(), braking, authority));
     }
 
     /**
@@ -228,6 +256,11 @@ public final class PilotSteering {
      *
      * <p>Refused outright on a profile whose boost multiplier is the neutral {@code 1}: the key would
      * change no speed and would only keep the steering non-neutral.
+     *
+     * <p>The speed it predicts is the boosted top speed <em>at this heat</em>. A pilot that predicted the
+     * cold figure on a hot vehicle would boost into a gap it cannot stop in, which on an autonomous
+     * vehicle reads as driving straight through the target — and the whole argument for this method is
+     * that by the time the current speed is too high it is too late to not have boosted.
      */
     @Contract(pure = true)
     private static boolean boosting(
@@ -235,13 +268,15 @@ public final class PilotSteering {
             int turnKey,
             double ahead,
             @NotNull VehicleProfile profile,
+            float heat,
             float braking,
             double authority
     ) {
         if (throttle <= 0 || turnKey != 0 || profile.boostMultiplier() <= 1F) {
             return false;
         }
-        final float boosted = profile.boostedForwardSpeedBlocksPerTick();
+        final float boosted = profile.boostedForwardSpeedBlocksPerTick()
+                * profile.motor().speedFactor(heat);
         final double overshoot = (double) boosted * (double) boosted / (2.0D * (double) braking);
         return ahead - overshoot > authority;
     }

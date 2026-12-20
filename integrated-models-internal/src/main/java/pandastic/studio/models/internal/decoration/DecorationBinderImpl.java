@@ -8,6 +8,7 @@ import pandastic.studio.models.api.decoration.DecorationBinder;
 import pandastic.studio.models.api.decoration.DecorationPlacement;
 import pandastic.studio.models.api.model.ModelManager;
 import pandastic.studio.models.api.rig.Rig;
+import pandastic.studio.models.internal.animation.PoseAnimationSource;
 import pandastic.studio.models.internal.binding.RigBindValidator;
 import pandastic.studio.models.internal.sim.SimulationLoop;
 import pandastic.studio.models.internal.sim.SimulationSettingsSource;
@@ -53,6 +54,9 @@ public final class DecorationBinderImpl implements DecorationBinder {
     private final @NotNull SimulationSettingsSource simulationSettings;
     private final @NotNull RigBindValidator validator;
 
+    /** Handed to every decoration this binder builds; see {@link PoseAnimationSource}. */
+    private final @NotNull PoseAnimationSource animations;
+
     /**
      * Every decoration handed out and not yet torn down.
      *
@@ -80,11 +84,35 @@ public final class DecorationBinderImpl implements DecorationBinder {
             @NotNull RigBindValidator validator,
             @NotNull ModelManager registry
     ) {
+        this(anchors, loop, drivers, simulationSettings, validator, PoseAnimationSource.NONE, registry);
+    }
+
+    /**
+     * @param anchors            how a world becomes something this layer may stand a model in
+     * @param loop               the single off-tick task every decoration's simulation is stepped from
+     * @param drivers            the single off-tick task every decoration's driver is published from
+     * @param simulationSettings where the solver, the cadence and the teleport thresholds come from
+     * @param validator          the offline check {@link #bind} runs; see {@link RigBindValidator}
+     * @param animations         where every decoration this binder builds reads the loaded pose
+     *                           animations from. {@link PoseAnimationSource#NONE} is the complete
+     *                           "this server has none" answer
+     * @param registry           where every decoration this binder hands out is published
+     */
+    public DecorationBinderImpl(
+            @NotNull DecorationAnchorFactory anchors,
+            @NotNull SimulationLoop loop,
+            @NotNull DecorationDriverLoop drivers,
+            @NotNull SimulationSettingsSource simulationSettings,
+            @NotNull RigBindValidator validator,
+            @NotNull PoseAnimationSource animations,
+            @NotNull ModelManager registry
+    ) {
         this.anchors = Objects.requireNonNull(anchors, "anchors");
         this.loop = Objects.requireNonNull(loop, "loop");
         this.drivers = Objects.requireNonNull(drivers, "drivers");
         this.simulationSettings = Objects.requireNonNull(simulationSettings, "simulationSettings");
         this.validator = Objects.requireNonNull(validator, "validator");
+        this.animations = Objects.requireNonNull(animations, "animations");
         this.registry = Objects.requireNonNull(registry, "registry");
     }
 
@@ -143,7 +171,7 @@ public final class DecorationBinderImpl implements DecorationBinder {
 
         final DecorationImpl decoration = new DecorationImpl(
                 rig, anchor, this.loop, this.drivers, this.simulationSettings, placement, ambient,
-                this::unregister);
+                this.animations, this::unregister);
         this.bound.add(decoration);
         this.registry.addModel(decoration);
         return decoration;

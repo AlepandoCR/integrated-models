@@ -1,5 +1,7 @@
 package pandastic.studio.models.internal.decoration;
 
+import pandastic.studio.models.api.render.EmissionCadence;
+import pandastic.studio.models.api.render.CadenceBounds;
 import org.bukkit.Location;
 import org.bukkit.entity.Entity;
 import org.junit.jupiter.api.Test;
@@ -10,7 +12,7 @@ import pandastic.studio.models.api.rig.PhysicsProfile;
 import pandastic.studio.models.api.rig.Rig;
 import pandastic.studio.models.internal.binding.RigBindValidator;
 import pandastic.studio.models.internal.model.ModelManagerImpl;
-import pandastic.studio.models.internal.render.AnimationOwnership;
+import pandastic.studio.models.api.rig.AnimationOwnership;
 import pandastic.studio.models.internal.render.RenderSettings;
 import pandastic.studio.models.internal.render.RenderSettingsSource;
 import pandastic.studio.models.internal.sim.SimulationLogger;
@@ -37,7 +39,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class DecorationBinderImplTest {
 
     private static final RenderSettingsSource RENDER =
-            RenderSettingsSource.fixed(new RenderSettings(1.0E-4F, 8, AnimationOwnership.RENDERER));
+            RenderSettingsSource.fixed(new RenderSettings(1.0E-4F, 8, AnimationOwnership.RENDERER,
+                    EmissionCadence.of(10, 10, new CadenceBounds(2, 59))));
 
     private final DecorationFixtures.Journal journal = new DecorationFixtures.Journal();
     private final FakeDecorationAnchor anchor = new FakeDecorationAnchor(this.journal);

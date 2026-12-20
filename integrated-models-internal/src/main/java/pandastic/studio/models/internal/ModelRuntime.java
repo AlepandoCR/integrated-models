@@ -11,15 +11,26 @@ import pandastic.studio.models.api.input.PlayerInputController;
 import pandastic.studio.models.api.model.ModelManager;
 import pandastic.studio.models.api.render.EmissionCadence;
 import pandastic.studio.models.api.rig.Rig;
+import pandastic.studio.models.api.vehicle.FlightBounds;
+import pandastic.studio.models.api.vehicle.VehicleBounds;
 import pandastic.studio.models.internal.ai.AiRuntime;
 import pandastic.studio.models.internal.ai.AiSettings;
 import pandastic.studio.models.internal.ai.AiSettingsSource;
+import pandastic.studio.models.internal.animation.PoseAnimationDiagnostic;
+import pandastic.studio.models.internal.animation.PoseAnimationLibrary;
+import pandastic.studio.models.internal.animation.PoseAnimationLoader;
+import pandastic.studio.models.internal.animation.PoseAnimationSource;
 import pandastic.studio.models.internal.binding.AnchorFactory;
 import pandastic.studio.models.internal.binding.AttackTracker;
 import pandastic.studio.models.internal.binding.DerivedLocomotionStageSource;
 import pandastic.studio.models.internal.binding.LocomotionStageSource;
 import pandastic.studio.models.internal.binding.ModelBinderImpl;
 import pandastic.studio.models.internal.binding.RigBindValidator;
+import pandastic.studio.models.internal.boss.ArenaRoster;
+import pandastic.studio.models.internal.boss.BossFaults;
+import pandastic.studio.models.internal.boss.BossHostFactory;
+import pandastic.studio.models.internal.boss.BossRuntime;
+import pandastic.studio.models.internal.config.ConfigMapper;
 import pandastic.studio.models.internal.config.ConfigReloadResult;
 import pandastic.studio.models.internal.config.ConfigService;
 import pandastic.studio.models.internal.config.ConfigSnapshot;
@@ -57,7 +68,10 @@ import pandastic.studio.models.internal.vehicle.RiderInputSource;
 import pandastic.studio.models.internal.vehicle.SeatChartSink;
 import pandastic.studio.models.internal.vehicle.VehicleBinderImpl;
 import pandastic.studio.models.internal.vehicle.VehicleHostFactory;
+import pandastic.studio.models.internal.vehicle.VehicleHudRegistryImpl;
 import pandastic.studio.models.internal.vehicle.VehicleSettings;
+import pandastic.studio.models.internal.binding.ViewerHoldListener;
+import pandastic.studio.models.internal.vehicle.VehicleBoardingListener;
 import pandastic.studio.models.internal.vehicle.VehicleSettingsSource;
 import pandastic.studio.models.internal.vehicle.VehicleVisualFactory;
 import pandastic.studio.models.internal.view.ViewLoop;
@@ -117,6 +131,15 @@ import java.util.stream.Stream;
  */
 final class ModelRuntime {
 
+    /**
+     * Where {@code animations/*.yml} is read from.
+     *
+     * <p>Beside {@code rigs/} rather than inside it, because the two are authored by different people:
+     * a rig names bones of somebody else's {@code .bbmodel}, an animation moves them over time, and a
+     * model pack may ship either without the other.
+     */
+    private static final String ANIMATION_DIRECTORY = "animations";
+
     /** Directory under the plugin's data folder that rig files are read from. */
     private static final String RIG_DIRECTORY = "rigs";
 
@@ -167,6 +190,20 @@ final class ModelRuntime {
      */
     private final @NotNull ModelManagerImpl modelManager = new ModelManagerImpl();
 
+    /**
+     * The published registry of every third-party rider-HUD element.
+     *
+     * <p>Owned here for the reason {@link #modelManager} is: its contents are other plugins' objects,
+     * resolved from other plugins' classloaders, and {@link #shutdown()} has to be able to empty it. A
+     * registry whose lifetime outlived this runtime would still be listing elements from plugins that are
+     * themselves being unloaded — which is the hazard {@code onDisable} calls {@code shutdown()} first
+     * for.
+     *
+     * <p>The element ceiling is read from the live snapshot per registration rather than captured, so the
+     * key stays hot-reloadable; see {@link VehicleHudRegistryImpl}.
+     */
+    private final @NotNull VehicleHudRegistryImpl hudElements;
+
     private final @NotNull SimulationLoop loop;
     private final @NotNull DecorationDriverLoop drivers;
 
@@ -187,6 +224,22 @@ final class ModelRuntime {
     private final @NotNull ModelBinderImpl models;
     private final @NotNull DecorationBinderImpl decorations;
     private final @NotNull VehicleBinderImpl vehicles;
+
+    /**
+     * The boss layer: every creature this server is fighting as a boss.
+     *
+     * <p>A <em>dependent</em> of the model binder, exactly as the vehicle binder is, and for the same
+     * reason: a boss's visual is a {@link pandastic.studio.models.api.binding.RiggedModel} that binder
+     * handed out, and so is every modelled projectile's carrier and every summon's model. That is what
+     * fixes its position in {@link #shutdown()} — before the three {@code despawnAll()} calls, not after.
+     *
+     * <p>Held rather than created on demand because it owns three things a bind cannot re-create: the
+     * per-creature registry the two listeners resolve a hit through, the shutdown latch that refuses a
+     * bind once the plugin is disabling, and the fault counters. It is never absent — the boss layer
+     * needs no NMS adapter, since its own health pool is this plugin's arithmetic rather than the
+     * platform's attribute, and a server with no adapter loses only a summon's ability to carry a plan.
+     */
+    private final @NotNull BossRuntime bosses;
     private final @NotNull AiRuntime ai;
 
     /**
@@ -201,6 +254,51 @@ final class ModelRuntime {
     private final @NotNull RigFactory rigFactory;
 
     private final @NotNull Map<String, Rig> rigs = new ConcurrentHashMap<>();
+
+    /**
+     * Every pose animation loaded from {@code animations/}.
+     *
+     * <p>Volatile and replaced wholesale, rather than a concurrent map filled in place: a load is
+     * all-or-nothing per pass, and a reader asking "how long is this animation" during a reload should
+     * see the previous pass or the next one and never a half-filled registry. The same discipline the
+     * configuration snapshot follows, for the same reason, and cheaper here because an animation is read
+     * far less often than a snapshot.
+     *
+     * <p>Loaded <strong>after</strong> the rigs, and that order is load-bearing rather than tidy: the
+     * rig-dependent checks — an animation naming a bone its rig does not declare, an {@code add} track on
+     * a bone the gait also writes, a {@code model:} assertion that disagrees — are performed against
+     * whatever rigs are loaded at the time, so a pass that ran first would skip every one of them and
+     * report a clean load for files that are wrong.
+     */
+    private volatile @NotNull PoseAnimationLibrary animations = PoseAnimationLibrary.EMPTY;
+
+    /**
+     * The seam every bound model, decoration and vehicle visual reads {@link #animations} and
+     * {@code animation.yml}'s concurrency ceiling through.
+     *
+     * <p>A field rather than a lambda built inline at each binder, so that all three binders demonstrably
+     * read one source: a second lambda over the same two expressions would be a second answer that could
+     * drift the moment either expression changed. Both reads are deliberately fresh — the library because
+     * a {@code /imreload} that loaded a new animation has to reach a model bound an hour ago, and the
+     * ceiling because lowering it must affect the next play rather than kill one already running.
+     */
+    private final @NotNull PoseAnimationSource animationSource = new PoseAnimationSource() {
+
+        @Override
+        public @NotNull PoseAnimationLibrary library() {
+            return ModelRuntime.this.animations;
+        }
+
+        @Override
+        public int maxConcurrentAnimations() {
+            return ModelRuntime.this.configs.snapshot().animationBounds().maxConcurrentAnimations();
+        }
+
+        @Override
+        public @NotNull String toString() {
+            return "ModelRuntime.animationSource[" + ModelRuntime.this.animations + "]";
+        }
+    };
 
     /** Guarded by {@code this}. See {@link #shutdown()} for why a latch rather than nothing. */
     private boolean stopped;
@@ -240,6 +338,29 @@ final class ModelRuntime {
         final NmsBridgeResolution nms = NmsBridgeLookup.resolve(Bukkit.getMinecraftVersion());
         final NmsBridge bridge = nms.bridge();
 
+        // Said out loud, because the alternative is what happened on a real server: a vehicle that
+        // would not climb a block, and nothing anywhere saying why. supportsLocalMove() is read in six
+        // places and was logged in none, so an unresolved mapping was indistinguishable from a
+        // misconfigured step height - and the two have nothing in common to try.
+        //
+        // The adapter's own toString() carries the answer and the reason, which is why the capability
+        // is reported rather than merely its presence. A warning when it is missing, because a
+        // ground vehicle silently stops climbing and the operator's step height stops meaning
+        // anything; info when it is there, next to the other capability lines start() prints.
+        if (bridge == null) {
+            logger.warn(Component.text("In-place vehicle movement is unavailable: this server has no"
+                    + " NMS adapter, so every vehicle step goes through the asynchronous teleport and"
+                    + " no vehicle climbs a step, whatever its step height says. " + nms.describe(),
+                    NamedTextColor.YELLOW));
+        } else if (bridge.movement().supportsLocalMove()) {
+            logger.info(Component.text("Vehicle movement: in-place, so steps are climbed — "
+                    + bridge.movement()));
+        } else {
+            logger.warn(Component.text("In-place vehicle movement did not resolve on this server, so"
+                    + " no vehicle climbs a step whatever its step height says — "
+                    + bridge.movement(), NamedTextColor.YELLOW));
+        }
+
         // 4. The input layer. Like the AI layer it never refuses: the movement half is platform API,
         //    so a server with no adapter still observes and publishes every rider's keys and loses only
         //    the ability to suppress one. Built before the vehicle hosts because the vehicle binder is
@@ -253,7 +374,7 @@ final class ModelRuntime {
                 (message, failure) -> logger.error(Component.text(message, NamedTextColor.RED),
                         failure));
 
-        return new ModelRuntime(
+        final ModelRuntime runtime = new ModelRuntime(
                 logger,
                 configs,
                 plugin.getDataFolder().toPath(),
@@ -266,6 +387,10 @@ final class ModelRuntime {
                 VehicleHostFactory.entities(plugin,
                         bridge == null ? DECLINING_MOVEMENT : bridge.movement(),
                         bridge == null ? DECLINING_INPUT : bridge.riderInput()),
+                // No bridge of any kind: a boss's health pool is this plugin's own arithmetic and the
+                // three writes a bind makes — knockback resistance, both invulnerability windows — are
+                // plain platform API, which is the whole reason this layer enables on every server.
+                BossHostFactory.entities(plugin),
                 RigBindValidator.renderer(renderSettings),
                 // Rigs with conventional limb names receive the configured walk cycle; decorative rigs
                 // still return null and retain their physics-only behaviour.
@@ -277,6 +402,47 @@ final class ModelRuntime {
                 // the sampler is built from one the constructor hands back rather than owning its own;
                 // see the two-pass note above, which this is the second instance of.
                 ViewerSampling.plugin(plugin, configs));
+
+        // Right-clicking a vehicle boards it.
+        //
+        // Here rather than beside the AttackTracker above, because the thing it needs is the
+        // vehicle binder, and that is built inside the constructor this call just ran. And here
+        // rather than inside the constructor, because this class takes no Plugin on purpose -
+        // that is what lets a test build a whole runtime with no server, and registering an
+        // event from a constructor would end it.
+        //
+        // The switch is read from the live snapshot on every click rather than captured, so
+        // /imreload reaches it; see the listener's own note on why that is a supplier.
+        Bukkit.getPluginManager().registerEvents(
+                new VehicleBoardingListener(runtime.vehicles(),
+                        () -> configs.snapshot().vehicle().boardOnRightClick()),
+                plugin);
+
+        // Here for the same two reasons: it needs the registry the constructor just built, and it
+        // registers an event, which a constructor this class deliberately keeps server-free may not.
+        // It is the only half of a per-viewer bone hold's lifetime that an event can answer; the
+        // render layer forgets a viewer it can no longer see without being told.
+        Bukkit.getPluginManager().registerEvents(
+                new ViewerHoldListener(runtime.modelManager()), plugin);
+
+        // The boss layer's two listeners, here for the same two reasons again: each needs the registry
+        // the constructor just built, and a constructor this class keeps server-free may not register an
+        // event.
+        //
+        // Both are *required* rather than optional, and that is worth saying because neither is a
+        // convenience. Without the damage listener a boss's own health pool is never charged and its
+        // creature takes platform damage straight to its vanilla health — so the first sword hit either
+        // does nothing or kills it outright, and none of boss.yml's scaling, attribution or arena
+        // reasoning is reachable. Without the projectile listener a vanilla projectile a boss launched
+        // never reports what it struck, so an AttackEffect's onHit is never called and the slot it
+        // occupies is freed only by its lifetime elapsing.
+        //
+        // Registered after the runtime exists and before start(), so no boss can be bound — and
+        // therefore no damage can be attributed — while either handler is absent.
+        Bukkit.getPluginManager().registerEvents(runtime.bosses().listener(), plugin);
+        Bukkit.getPluginManager().registerEvents(runtime.bosses().projectileListener(), plugin);
+
+        return runtime;
     }
 
     /**
@@ -338,6 +504,10 @@ final class ModelRuntime {
      * @param anchors           how an entity becomes something the binding layer may read
      * @param decorationAnchors how a world becomes something a decoration may stand in
      * @param hosts             how an entity becomes something the vehicle layer may drive
+     * @param bossHosts         how a creature becomes something the boss layer may step. Separate from
+     *                          {@code hosts} because the two answer different questions about different
+     *                          entities: a vehicle host owns a root's movement, a boss host owns a
+     *                          creature's step, its knockback resistance and its kill
      * @param validator         the offline rig check every binder runs before it hands out a handle
      * @param locomotion        the walk cycle for a rig, or {@link LocomotionStageSource#NONE}
      * @param ai                the AI layer, or the reason there is none
@@ -358,6 +528,7 @@ final class ModelRuntime {
             @NotNull AnchorFactory anchors,
             @NotNull DecorationAnchorFactory decorationAnchors,
             @NotNull VehicleHostFactory hosts,
+            @NotNull BossHostFactory bossHosts,
             @NotNull RigBindValidator validator,
             @NotNull LocomotionStageSource locomotion,
             @NotNull AiRuntime ai,
@@ -399,10 +570,15 @@ final class ModelRuntime {
         // configs::clips satisfies the clip layer's source directly and allocation-free, because the
         // snapshot stores that value whole — the same property view() and binding() have, and the
         // reason none of the three needs the memoisation simulationSource(...) does.
+        // The animation source goes to both binders, which is what makes a loaded animations/*.yml
+        // reachable from a model at all: without it every model carries PoseAnimationSource.NONE and
+        // playPoseAnimation is refused by the library lookup on every name. A vehicle's visual is a model
+        // this binder hands out, so it inherits the same source and needs no third wiring site.
         this.models = new ModelBinderImpl(anchors, this.loop, this.simulationSettings,
-                configs::binding, validator, locomotion, configs::clips, this.modelManager);
+                configs::binding, validator, locomotion, configs::clips, this.animationSource,
+                this.modelManager);
         this.decorations = new DecorationBinderImpl(decorationAnchors, this.loop, this.drivers,
-                this.simulationSettings, validator, this.modelManager);
+                this.simulationSettings, validator, this.animationSource, this.modelManager);
         // The seat chart goes to the component logger rather than through the simulation logger: it is
         // an operator-facing report about a rig, not a diagnostic about a step that threw, and its
         // colour is how it says which seats nobody can sit on.
@@ -417,15 +593,51 @@ final class ModelRuntime {
         // throttled and eventually detached by one policy rather than by a second one that could drift.
         // A second *instance* of that policy is correct: the counters are keyed by what failed, and a
         // controller and an input binding are never the same thing.
+        // The element ceiling is a supplier over the live snapshot rather than a figure read now: a
+        // registration is rare and hot-reloadable, so asking per registration is both cheap and the only
+        // way hud.maxElements can take effect without a restart.
+        this.hudElements = new VehicleHudRegistryImpl(
+                () -> configs.snapshot().vehicle().hud().maxElements());
         this.vehicles = new VehicleBinderImpl(hosts, VehicleVisualFactory.binding(this.models),
                 this.vehicleSettings, clock, simulationLogger,
                 SeatChartSink.component(logger), this.modelManager,
                 RiderInputSource.of(this.inputs.controller()),
                 InputFaultSink.throttled(configs::input, clock,
                         (message, failure) -> logger.error(
-                                Component.text(message, NamedTextColor.RED), failure)));
+                                Component.text(message, NamedTextColor.RED), failure)),
+                this.hudElements);
 
-        // 3. The culler's model sources, once the binders exist. Two and not three: a vehicle's visual is
+        // 3. The boss layer, after the binders because it is built on two of them and on the view index.
+        //
+        //    The roster reads the *existing* per-viewer position index rather than scanning a world: who
+        //    is in an arena is a question the view layer already answers every sampleIntervalTicks, so a
+        //    second scan would be a second answer that could disagree with the one the culler uses — and
+        //    it would be a world read from the boss's own off-region step, which is not legal.
+        //
+        //    The model binder is handed in so a modelled projectile's carrier and a summon can carry a
+        //    rig; the AI service so a summon can carry a plan, which is the one capability here that a
+        //    server with no adapter loses; and the registry so a boss is published beside every other
+        //    model this plugin has in the world. The pause factory is the AI layer's, because a pause is
+        //    four things and three of them are a brain's — see internal.ai.CreatureAiPause.
+        //
+        //    configs::boss satisfies the source directly and allocation-free, because the snapshot stores
+        //    that value whole — the property view(), binding() and clips() have, and the reason it needs
+        //    none of the memoisation simulationSource(...) does.
+        this.bosses = new BossRuntime(
+                Objects.requireNonNull(bossHosts, "bossHosts"),
+                new ArenaRoster(this.viewers),
+                configs::boss,
+                new BossFaults(
+                        (message, failure) -> logger.error(
+                                Component.text(message, NamedTextColor.RED), failure),
+                        configs::boss,
+                        clock::nanoTime),
+                this.ai.bossPauses(),
+                this.models,
+                this.ai.creatureAi().orElse(null),
+                this.modelManager);
+
+        // 4. The culler's model sources, once the binders exist. Two and not three: a vehicle's visual is
         //    a model the model binder handed out, so it is already in the first of these — and a vehicle
         //    root is a platform entity the server tracks on its own terms, which is not ours to cull.
         //    Each binder's own membership is the authority rather than a registry here; see
@@ -435,6 +647,10 @@ final class ModelRuntime {
 
         this.rigFactory = RigFactory.of(this::rigs, ModelBoneSource.renderer(), this::rigLoadSettings);
         loadRigs();
+        // After the rigs, always: every rig-dependent check an animation gets is performed against what
+        // is loaded at the time, so the other order reports a clean load for files that name bones no rig
+        // declares.
+        loadAnimations();
     }
 
     /**
@@ -447,6 +663,12 @@ final class ModelRuntime {
      * <p>The order between the two does not matter — they share nothing and neither drives the other —
      * but both have to be running before the first bind, and a reader looking for the symmetry with
      * {@link #shutdown()} should find it here.
+     *
+     * <p>Five capability lines go out from here — the cadence, the culling,
+     * {@link #sayWhatAVehicleMayJump() what a vehicle may jump},
+     * {@link #sayWhatMayBeFlown() what may be flown} and what a boss may field — and each one is a figure
+     * an operator checks against before believing anything else about its layer. A sixth, in-place vehicle
+     * movement, is said by {@link #create(Plugin)} because it is resolved there.
      */
     void start() {
         this.loop.start();
@@ -473,12 +695,117 @@ final class ModelRuntime {
                 + " tick(s) within " + culling.viewRangeBlocks() + " blocks, omnidirectional inside "
                 + culling.nearRadiusBlocks() + "; a model no viewer holds is not simulated"));
 
+        sayWhatAVehicleMayJump();
+        sayWhatMayBeFlown();
+
+        // The fifth capability line, and the jump line's own argument for existing: the figure that
+        // bounds a boss fight's per-step cost is the PRODUCT of a boss.yml key and an ai.yml key, so no
+        // single key an operator opens says what a boss may field. The boss layer says its own sentence,
+        // because the product is its arithmetic; the sensor ceiling is passed in because it is the AI
+        // layer's key and reading it here is how the two files meet in one line rather than in neither.
+        this.logger.info(Component.text(
+                this.bosses.sayWhatABossMayField(this.configs.snapshot().aiBounds().maxSensors())));
+
         // Logged once, and as a warning rather than an error: the rendering pipeline does not need NMS,
         // so this is a reduced feature set rather than a fault. An operator asking why the AI service is
         // absent has no other way to find out which adapters were passed over and why.
         if (this.ai.creatureAi().isEmpty()) {
             this.logger.warn(Component.text(this.ai.unavailableReason(), NamedTextColor.YELLOW));
         }
+    }
+
+    /**
+     * Says once, at enable, how far a vehicle on this server may launch itself off a ramp.
+     *
+     * <h2>Why a capability line and not a key an operator can read back</h2>
+     * The launch is the product of <em>four</em> keys in {@code vehicle.yml} and one decision in a
+     * plugin's own file, which is why no single key an operator opens says what a vehicle may do:
+     * {@code terrain.maxLaunchEfficiency} is a <em>fraction</em>, and the figure that matters — the
+     * upward blocks per tick, which is what the platform's own velocity ceiling is measured against — is
+     * that fraction times the sine of the steepest grade a block grid expresses times the speed, the
+     * boost and the heat multiplier. The same argument the in-place movement line is there for: a
+     * capability nobody states is one an operator cannot tell from a misconfiguration, and the two have
+     * nothing in common to try.
+     *
+     * <p>The figure comes from {@link ConfigMapper#worstLaunchBlocksPerTick}, which is also what
+     * {@code checkLaunchAgainstUnsafeVelocity} refuses a file by, so this line and that complaint cannot
+     * describe different servers. The trigonometry inside it is the published
+     * {@code TerrainResponse.launchSpeedBlocksPerTick} — the same call the solver makes.
+     *
+     * <h2>Both halves, because either alone is misleading</h2>
+     * The ceiling is what a <em>plugin's</em> profile is refused against: a consumer asking for more than
+     * it does not get a weaker jump, it does not get a vehicle at all. The ground default is what a
+     * vehicle whose plugin says nothing about terrain inherits, and it ships at zero — so the common
+     * reading of this line is "jumping is permitted and nothing inherits it", which is exactly the state
+     * an operator trying the feature on their own terrain needs to recognise.
+     */
+    private void sayWhatAVehicleMayJump() {
+        final VehicleSettings vehicles = this.vehicleSettings.current();
+        final VehicleBounds limits = vehicles.bounds();
+        final float ceiling = limits.terrain().maxLaunchEfficiency();
+        if (ceiling == 0F) {
+            // Not a warning: an operator who set it to zero meant it, and a server that permits no
+            // jumping is as valid as one that permits no drifting. What the line has to carry is the
+            // consequence that is easy to be surprised by, which is that the refusal is wholesale.
+            this.logger.info(Component.text("Vehicle launches: forbidden —"
+                    + " terrain.maxLaunchEfficiency is 0, so a profile asking to redirect any of its"
+                    + " speed upward off a ramp is refused by name and the plugin that asked does not"
+                    + " spawn that vehicle at all"));
+            return;
+        }
+        final float worst = ConfigMapper.worstLaunchBlocksPerTick(ceiling,
+                limits.maxSpeedBlocksPerTick(), limits.maxBoostMultiplier(),
+                limits.motor().maxSpeedMultiplier());
+        final float inherited = vehicles.terrainDefaults().ground().launchEfficiency();
+        this.logger.info(Component.text("Vehicle launches: at most " + worst
+                + " block(s) per tick upward, which is terrain.maxLaunchEfficiency " + ceiling
+                + " off the steepest grade a block grid expresses at this file's own speed, boost and"
+                + " heat ceilings; a ground vehicle whose own plugin declares no terrain response "
+                + (inherited == 0F
+                        ? "does not jump, because terrain.groundLaunchEfficiency is 0"
+                        : "redirects " + inherited + " of its speed, from"
+                                + " terrain.groundLaunchEfficiency")));
+    }
+
+    /**
+     * Says once, at enable, how briskly anything on this server may be flown.
+     *
+     * <h2>Why this one needs a line even though every figure in it is a single key</h2>
+     * Not because the arithmetic is hidden — unlike the launch, each of these four ceilings means exactly
+     * what it says — but because <strong>nothing inherits them</strong>, and that is the half an operator
+     * who has just turned the keys up cannot see. There is no {@code flight.<kind>*} default: a
+     * {@code FLYER} whose plugin declares no {@link pandastic.studio.models.api.vehicle.FlightResponse}
+     * does not fly, however permissive this file is, because flight is a regime a plugin opts into rather
+     * than a coefficient a kind receives. An operator who set the ceilings and saw nothing change would
+     * otherwise have no way to tell that from a misconfiguration, which is the same argument the in-place
+     * movement line and the jump line are both there for.
+     *
+     * <p>Both halves, for {@link #sayWhatAVehicleMayJump()}'s reason: the ceiling is what a plugin's
+     * profile is refused against — a consumer asking for more does not get a gentler aeroplane, it does
+     * not get a vehicle at all — and the sentence about inheritance is the state a reader needs to
+     * recognise.
+     */
+    private void sayWhatMayBeFlown() {
+        final FlightBounds limits = this.vehicleSettings.current().bounds().flight();
+        if (limits.maxPitchRateDegreesPerTick() == 0F && limits.maxRollRateDegreesPerTick() == 0F) {
+            // Not a warning, for the jump line's reason: a server that flies nothing is as valid as one
+            // that forbids drifting. Both axes, because either alone leaves an aircraft that cannot be
+            // flown rather than one that is not permitted — and a profile with one of them set is still
+            // refused by name on whichever it asked for.
+            this.logger.info(Component.text("Vehicle flight: forbidden —"
+                    + " flight.maxPitchRateDegreesPerTick and flight.maxRollRateDegreesPerTick are both"
+                    + " 0, so a profile carrying a FlightResponse is refused by name and the plugin that"
+                    + " asked does not spawn that vehicle at all"));
+            return;
+        }
+        this.logger.info(Component.text("Vehicle flight: at most "
+                + limits.maxPitchRateDegreesPerTick() + " degree(s) of pitch and "
+                + limits.maxRollRateDegreesPerTick() + " of roll per tick, a dive worth at most "
+                + limits.maxSpeedCouplingBlocksPerTickSquared()
+                + " block(s) per tick squared and a stall sinking at most "
+                + limits.maxStallSinkBlocksPerTick()
+                + "; nothing inherits any of it — a flyer whose own plugin declares no FlightResponse is"
+                + " driven rather than flown, because flight is a regime a plugin opts into"));
     }
 
     /**
@@ -492,14 +819,16 @@ final class ModelRuntime {
      *       they would be reading registries that are being emptied underneath them — not a crash,
      *       because every registration is checked inside the pass, but a pass that writes poses for
      *       models that are being released.</li>
-     *   <li><strong>Vehicles, then decorations, then models</strong> — the reverse of the order they
-     *       were constructed in. A vehicle's visual is a model handed out by the model binder, so a
-     *       vehicle is a dependent of it: tearing the models down first would leave every vehicle's
+     *   <li><strong>Bosses, then vehicles, then decorations, then models</strong> — the reverse of the
+     *       order they were constructed in. A vehicle's visual is a model handed out by the model binder,
+     *       so a vehicle is a dependent of it: tearing the models down first would leave every vehicle's
      *       teardown running against a visual that is already gone. That is survivable, because a
      *       despawn is idempotent, and it is still the wrong direction — a dependent goes before the
-     *       thing it was built on, and then each layer only has to sweep what nobody else owns.</li>
+     *       thing it was built on, and then each layer only has to sweep what nobody else owns. A boss is
+     *       the same shape and one step further out: its visual, every modelled projectile's carrier and
+     *       every summon's model all came from that same binder, so it goes first of the four.</li>
      *   <li><strong>The AI layer last.</strong> It shares no task, no registry and no handle with the
-     *       four above, so its position is not what makes the tasks safe — every one of its sensor
+     *       five above, so its position is not what makes the tasks safe — every one of its sensor
      *       tasks is cancelled synchronously by its own uninstall whenever that happens. It goes last so
      *       that the sequence reads in one direction, "stop stepping, remove from the world, stop
      *       deciding", and so that a behaviour body mid-flight on a region thread can only ever observe
@@ -540,6 +869,15 @@ final class ModelRuntime {
         final int closedBindings = this.inputs.shutdown();
 
         // 3. The world, in the reverse of construction order.
+        //
+        //    Bosses first, and for the vehicle's own reason read one layer out: a boss's visual, every
+        //    modelled projectile's carrier and every summon's model are all models the model binder
+        //    handed out, so a boss is a dependent of it — and of the AI layer below, since a summon may
+        //    carry a plan. Tearing the models down first would leave each boss's teardown releasing a
+        //    visual that is already gone, which is survivable (a despawn is idempotent) and is still the
+        //    wrong direction. It also matters that this happens before the AI layer: a boss that is
+        //    paused has a brain hold taken out on it, and the release is part of its teardown.
+        final int stoppedBosses = this.bosses.shutdown();
         final int stoppedVehicles = this.vehicles.despawnAll();
         final int stoppedDecorations = this.decorations.despawnAll();
         final int stoppedModels = this.models.despawnAll();
@@ -547,13 +885,23 @@ final class ModelRuntime {
         // 4. The AI layer.
         final int uninstalled = this.ai.shutdown();
 
-        // 5. State.
+        // 5. State. The HUD registry with it, and that is not housekeeping either: every entry is another
+        //    plugin's object resolved from another plugin's classloader, and a registry that outlived this
+        //    runtime would be listing elements from plugins that are themselves being unloaded. A
+        //    well-behaved consumer calls unregisterAll from its own onDisable, which is the api's stated
+        //    obligation — this is what covers the one that does not, and the plugin-disable order that
+        //    puts us first.
+        final int droppedElements = this.hudElements.clear();
         this.rigs.clear();
+        // Pure data, like the rigs, and released for the same reason: a teardown above is entitled to
+        // name what it was playing in a message, so this is last.
+        this.animations = PoseAnimationLibrary.EMPTY;
 
         this.logger.info(Component.text("Stopped: " + stoppedModels + " model(s), "
                 + stoppedDecorations + " decoration(s), " + stoppedVehicles + " vehicle(s), "
+                + stoppedBosses + " boss(es), "
                 + uninstalled + " AI installation(s), " + closedBindings + " input binding(s), "
-                + stoppedSamplers + " viewer sampler(s)"));
+                + stoppedSamplers + " viewer sampler(s), " + droppedElements + " HUD element(s)"));
     }
 
     /** Whether {@link #shutdown()} has run. */
@@ -569,6 +917,40 @@ final class ModelRuntime {
      */
     @NotNull ModelManager modelManager() {
         return this.modelManager;
+    }
+
+    /**
+     * Every pose animation this server loaded.
+     *
+     * <p>One volatile read of an immutable registry, so it is safe from any thread and from inside a
+     * simulation step.
+     *
+     * <p>Reachable from a model, through {@link #animationSource}: both binders are handed that seam, so
+     * every {@code RiggedModel}, every {@code Decoration} and — by routing to its visual — every
+     * {@code Vehicle} answers the two published readers for real and plays what is loaded here. The
+     * <strong>rotate</strong> channel and the two stepped ones reach the client;
+     * {@code PoseChannel.SCALE} and {@code PoseChannel.TINT} are computed by nothing rather than
+     * neutralised by something, which {@code AnimationStage} states and
+     * {@code docs/pose-animations.md} names as later phases.
+     *
+     * <p>Loading is also what makes a malformed file an operator's problem at the moment they write it:
+     * every file in {@code animations/} is parsed and checked against {@code animation.yml}'s four
+     * ceilings, {@code render.yml}'s emission rate and the loaded rigs, and every diagnostic reaches the
+     * console at enable and on {@code /imreload}.
+     */
+    @NotNull PoseAnimationLibrary animations() {
+        return this.animations;
+    }
+
+    /**
+     * The boss layer, which is both this plugin's {@code BossBinder} and the owner of the two listeners.
+     *
+     * <p>Part of the api, like {@link #modelManager()} and the three binders: a consumer cannot build one,
+     * because binding a boss needs the arena roster the view layer maintains and the registry the damage
+     * listener resolves a hit through.
+     */
+    @NotNull BossRuntime bosses() {
+        return this.bosses;
     }
 
     /** The loop every simulation is driven from. */
@@ -628,6 +1010,19 @@ final class ModelRuntime {
     /** How a consumer makes an entity a vehicle. */
     @NotNull VehicleBinderImpl vehicles() {
         return this.vehicles;
+    }
+
+    /**
+     * Where a plugin that did not create a vehicle puts something on its riders' HUD.
+     *
+     * <p>Part of the api, like {@link #modelManager()} and for the same reason: it is exactly a thing a
+     * consumer cannot build for itself. Returned as the implementation type rather than the interface
+     * because {@link #shutdown()} needs {@link VehicleHudRegistryImpl#clear()}, which is deliberately not
+     * published — "wipe every plugin's elements" is not an operation one consumer should be able to
+     * perform on another's.
+     */
+    @NotNull VehicleHudRegistryImpl hudElements() {
+        return this.hudElements;
     }
 
     /** The AI service, if this server has an NMS adapter. */
@@ -803,6 +1198,13 @@ final class ModelRuntime {
         this.rigs.clear();
         this.rigFactory.invalidateAll();
         loadRigs();
+        // Re-read on every applied reload, and that is not merely symmetry with the rigs. Two of the
+        // checks an animation is held to are read out of the configuration rather than out of the file —
+        // the emission rate every segment and every rotation is judged against, and the animation-owned
+        // bone policy — so a reload that moved render.yml's emissionHz changes which files are acceptable.
+        // Re-reading is also the only way an operator who has just edited an animation sees it take
+        // effect, which is the contract /imreload exists to keep.
+        loadAnimations();
         return result;
     }
 
@@ -881,7 +1283,15 @@ final class ModelRuntime {
         final SnapshotCache<RenderSettings> cache = new SnapshotCache<>(snapshot -> new RenderSettings(
                 snapshot.render().boneDirtyEpsilonRadians(),
                 snapshot.render().boneNamesInMessage(),
-                snapshot.render().animationOwnership()));
+                snapshot.render().animationOwnership(),
+                // Against the POSE emission rate rather than the loop rate, because a per-viewer pass
+                // runs inside a pose emission and nowhere else, so that is the unit its interval is
+                // counted in. ConfigMapper has already refused a pair these two rates cannot produce a
+                // cadence from, so this cannot throw here — see checkViewerRateCoherence.
+                EmissionCadence.of(
+                        snapshot.render().emissionHz(),
+                        snapshot.render().viewerEmissionHz(),
+                        snapshot.cadenceBounds())));
         return () -> cache.of(configs.snapshot());
     }
 
@@ -928,7 +1338,12 @@ final class ModelRuntime {
                     // to TerrainSampling.EVERY_STEP and the terrain.sample* keys would be inert: every
                     // vehicle would read the blocks under it on every control step, which is the cost
                     // those keys exist to bound.
-                    options.terrainSampling());
+                    options.terrainSampling(),
+                    // The same again. Without this argument the bundle would default to
+                    // HudSettings.SILENT and all four hud.* keys would be inert: no vehicle on the
+                    // server could show a rider HUD however its consumer was configured, and nothing
+                    // would say why.
+                    options.hud());
         });
         return () -> cache.of(configs.snapshot());
     }
@@ -1004,6 +1419,67 @@ final class ModelRuntime {
 
         this.logger.info(Component.text("Loaded " + this.rigs.size() + " rig(s) from "
                 + RIG_DIRECTORY + "/"));
+    }
+
+    /**
+     * Reads {@code animations/} into {@link #animations}, after the rigs.
+     *
+     * <h2>Why an absent folder is silent where an absent {@code rigs/} ships an example</h2>
+     * A server with no rigs has nothing this plugin can render and the example is the shortest route to a
+     * working one. A server with no animations is a perfectly ordinary server: every model kind works, the
+     * gait and the physics are untouched, and the only thing missing is a motion somebody would have had to
+     * author. Writing an example here would put a file on every operator's disk describing a feature they
+     * did not ask for, so the folder is simply read when it exists.
+     *
+     * <h2>Why the count is logged even when it is zero on a server that has the folder</h2>
+     * For {@code loadRigs()}'s reason: an operator who has written animations and sees none loaded has no
+     * other way to tell "the folder was not read" from "every file in it was refused", and the diagnostics
+     * above the line say which. A folder that does not exist logs nothing at all, because there is no
+     * question to answer.
+     */
+    private void loadAnimations() {
+        final Path directory = this.dataFolder.resolve(ANIMATION_DIRECTORY);
+        if (!Files.isDirectory(directory)) {
+            // Not a diagnostic and not an example. See the javadoc: no animations is a valid server.
+            this.animations = PoseAnimationLibrary.EMPTY;
+            return;
+        }
+
+        final ConfigSnapshot snapshot = this.configs.snapshot();
+        final PoseAnimationLoader.Directory read = PoseAnimationLoader.loadDirectory(
+                directory,
+                this.configs.animation(),
+                snapshot.render().emissionHz(),
+                // The runtime's own registry, keyed by Rig.normalise already, which is what the loader
+                // documents it wants. Handing it in rather than re-keying is what keeps the two sides
+                // agreeing about a rig whose name carries a renderer tag prefix.
+                this.rigs,
+                snapshot.render().animationOwnership());
+
+        // diagnostics.yml's two rig keys govern this as well, deliberately: an operator asking "tell me
+        // about files I authored that this plugin could not use" is asking one question, and a second
+        // switch for animations would be a key whose only purpose is to disagree with the first.
+        //
+        // The severities are two separate enums and are translated rather than shared, which is not an
+        // oversight on either side: a rig clamps a bad coefficient and carries on where an animation has
+        // nothing to clamp, so the two types mean different things by WARNING and sharing one would couple
+        // two formats that are free to grow apart. The translation goes through isError() rather than
+        // through ordinal(), so neither enum gaining a third constant can silently re-point it.
+        final ConfigSnapshot.DiagnosticsOptions options = snapshot.diagnostics();
+        for (final PoseAnimationDiagnostic diagnostic : read.diagnostics()) {
+            final boolean error = diagnostic.isError();
+            if (!options.shouldLog(error
+                    ? RigDiagnostic.Severity.ERROR
+                    : RigDiagnostic.Severity.WARNING)) {
+                continue;
+            }
+            this.logger.warn(Component.text(diagnostic.format(),
+                    error ? NamedTextColor.RED : NamedTextColor.YELLOW));
+        }
+
+        this.animations = read.library();
+        this.logger.info(Component.text("Loaded " + read.library().size() + " pose animation(s) from "
+                + ANIMATION_DIRECTORY + "/"));
     }
 
     private void loadRig(@NotNull Path file, @NotNull RigLoadSettings settings) {

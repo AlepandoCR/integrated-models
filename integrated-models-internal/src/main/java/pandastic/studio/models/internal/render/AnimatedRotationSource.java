@@ -1,6 +1,7 @@
 package pandastic.studio.models.internal.render;
 
 import org.jetbrains.annotations.NotNull;
+import pandastic.studio.models.api.rig.AnimationOwnership;
 
 /**
  * Reads the renderer's <em>live</em> animated rotation for the bones a clip owns.

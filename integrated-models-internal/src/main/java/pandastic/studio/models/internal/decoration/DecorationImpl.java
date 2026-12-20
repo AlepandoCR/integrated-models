@@ -2,10 +2,18 @@ package pandastic.studio.models.internal.decoration;
 
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.bukkit.entity.Player;
 import pandastic.studio.models.api.decoration.AmbientMotion;
 import pandastic.studio.models.api.decoration.Decoration;
 import pandastic.studio.models.api.decoration.DecorationPlacement;
+import pandastic.studio.models.api.model.Model;
+import pandastic.studio.models.api.animation.PoseAnimation;
 import pandastic.studio.models.api.rig.Rig;
+import pandastic.studio.models.internal.animation.PoseAnimationSource;
+import pandastic.studio.models.internal.sim.AnimationHolder;
+import pandastic.studio.models.internal.sim.BoneHoldHolder;
+import pandastic.studio.models.internal.sim.BoneStateSink;
+import pandastic.studio.models.internal.sim.ViewerBoneHoldHolder;
 import pandastic.studio.models.internal.sim.DriverHolder;
 import pandastic.studio.models.internal.sim.ModelSimulation;
 import pandastic.studio.models.internal.sim.SimulationLoop;
@@ -38,6 +46,14 @@ import java.util.function.Consumer;
  *   <li><strong>No locomotion.</strong> A decoration does not walk, so its simulation carries no gait
  *       stage and its at-rest test is the physics alone.</li>
  * </ul>
+ *
+ * <h2>The appearance vocabulary, which this class did not implement until 2.1.0</h2>
+ * Thirteen of the fourteen setters are routed to the rendering through {@link #control}; the fourteenth,
+ * {@code setRotation}, is a documented no-op because the placement already writes it. Before that, every
+ * one of them was {@code Model}'s no-op default — so {@code decoration.setGlow(false)} did nothing, said
+ * nothing, and had no workaround, while the backend adapter behind the seam had been fully wired the
+ * whole time and was therefore unreachable code. The gap was invisible because the entity path next door
+ * implements all fourteen and the two were never read side by side.
  *
  * <h2>The property this class exists to hold: a resting decoration is silent</h2>
  * Three things have to line up, and all three are here rather than spread across the layer. The driver
@@ -80,7 +96,8 @@ import java.util.function.Consumer;
  *   <li>Release the tracker, on a thread allowed to fire a platform event.</li>
  * </ol>
  */
-public final class DecorationImpl implements Decoration, DrivenDecoration, CullableModel {
+public final class DecorationImpl
+        implements Decoration, DrivenDecoration, CullableModel, BoneStateSink {
 
     /**
      * Published by whoever drives this decoration, read by the simulation thread. The seam, and the only
@@ -90,6 +107,36 @@ public final class DecorationImpl implements Decoration, DrivenDecoration, Culla
 
     /** Who currently holds this decoration's bones. The same type the distance culler drives. */
     private final @NotNull ModelViewport viewport = new ModelViewport();
+
+    /**
+     * What a consumer is holding at a commanded rotation, read by the simulation thread once per step.
+     *
+     * <p>The one appearance-adjacent operation that does <strong>not</strong> go through
+     * {@link #control}, and the difference is worth stating: a hold reaches the <em>pose</em> — one
+     * published value, no entity, no tracker, no world — while the tint, the glow and the rest reach the
+     * renderer, which may only be touched from the thread that owns the anchor. A lamp whose shade a
+     * plugin wants angled is the same operation a sled's throttle is.
+     */
+    private final @NotNull BoneHoldHolder holds = new BoneHoldHolder();
+
+    /**
+     * The per-viewer counterpart of {@link #holds}, pushed down to the rendering rather than read by the
+     * simulation: the emission pass is the only layer that can address one connection.
+     */
+    private final @NotNull ViewerBoneHoldHolder viewerHolds = new ViewerBoneHoldHolder();
+
+    /**
+     * What a consumer has asked this decoration to play, drained by the simulation thread once per step.
+     *
+     * <p>{@link #holds}' sibling in every respect that matters here: owned by the decoration rather than by
+     * its simulation, so an animation played between binding and {@link #spawn()} is in force on the first
+     * step, and built for every decoration because the library is hot-reloadable. See
+     * {@code RiggedModelImpl} for the full argument; it is the same seam on the same terms.
+     */
+    private final @NotNull AnimationHolder animations;
+
+    /** Where the loaded animations and the concurrency ceiling are read from, on every {@code play}. */
+    private final @NotNull PoseAnimationSource animationSource;
 
     private final @NotNull ModelViewportSink viewportSink = new Viewport();
 
@@ -154,6 +201,36 @@ public final class DecorationImpl implements Decoration, DrivenDecoration, Culla
             @NotNull AmbientMotion ambient,
             @NotNull Consumer<DecorationImpl> onStopped
     ) {
+        this(rig, anchor, loop, drivers, simulationSettings, placement, ambient,
+                PoseAnimationSource.NONE, onStopped);
+    }
+
+    /**
+     * @param anchor             the world this decoration stands in, and the only thing that may create
+     *                           its tracker
+     * @param loop               the single off-tick task every simulation is stepped from
+     * @param drivers            the single off-tick task every decoration's driver is published from
+     * @param simulationSettings where the solver, the cadence and the teleport thresholds come from
+     * @param placement          where it stands until somebody moves it
+     * @param ambient            how exposed it is to the ambient field
+     * @param animations         where the loaded pose animations and the per-model concurrency ceiling
+     *                           are read from. {@link PoseAnimationSource#NONE} is the complete "this
+     *                           server has none" answer
+     * @param onStopped          told once when this decoration has torn down, whether it ever spawned
+     */
+    public DecorationImpl(
+            @NotNull Rig rig,
+            @NotNull DecorationAnchor anchor,
+            @NotNull SimulationLoop loop,
+            @NotNull DecorationDriverLoop drivers,
+            @NotNull SimulationSettingsSource simulationSettings,
+            @NotNull DecorationPlacement placement,
+            @NotNull AmbientMotion ambient,
+            @NotNull PoseAnimationSource animations,
+            @NotNull Consumer<DecorationImpl> onStopped
+    ) {
+        this.animationSource = Objects.requireNonNull(animations, "animations");
+        this.animations = new AnimationHolder(this.animationSource::maxConcurrentAnimations);
         this.rig = Objects.requireNonNull(rig, "rig");
         this.anchor = Objects.requireNonNull(anchor, "anchor");
         this.loop = Objects.requireNonNull(loop, "loop");
@@ -242,11 +319,21 @@ public final class DecorationImpl implements Decoration, DrivenDecoration, Culla
             // A driver left over from a previous binding describes motion that is not happening.
             this.driver.reset();
 
-            // No locomotion: a decoration does not walk, so its at-rest test is the physics alone.
+            // No locomotion: a decoration does not walk, so its at-rest test is the physics and the
+            // holds. The holder is this decoration's own and outlives the simulation, so an angle set
+            // before the spawn is already in force on the first step.
+            // The animation holder and this decoration itself go in beside the hold holder, for
+            // RiggedModelImpl's two stated reasons: the holder outlives the simulation, and this class's
+            // own setBoneGlow / setBoneVisible are exactly BoneStateSink's two operations and already hop
+            // onto the owning thread through control(..).
             final ModelSimulation built = new ModelSimulation(
-                    this.rig, this.simulationSettings, opened.sink(), this.driver);
+                    this.rig, this.simulationSettings, opened.sink(), this.driver, null, this.holds,
+                    this.animations, this);
 
             this.rendering = opened;
+            // After the field, so a per-viewer hold set before this spawn reaches the emission pass:
+            // the render layer keeps its own copy rather than reading the holder by reference.
+            opened.viewerHolds(this.viewerHolds.current());
             this.simulation = built;
             registered = this.loop.register(built);
             driven = this.drivers.register(this);
@@ -325,6 +412,10 @@ public final class DecorationImpl implements Decoration, DrivenDecoration, Culla
 
         this.simulation = null;
         this.driver.reset();
+        // Published as stopped, so a despawned decoration reports an empty playingPoseAnimations() rather
+        // than claiming to be mid-animation. RiggedModelImpl's own argument; nothing drains these, and
+        // AnimationRequests answers from the projection, which is what makes the answer right anyway.
+        this.animations.stopAll();
 
         // 3. and 4. Stop writing, then release.
         final DecorationRendering opened = this.rendering;
@@ -476,6 +567,206 @@ public final class DecorationImpl implements Decoration, DrivenDecoration, Culla
         return this.viewport.shownCount();
     }
 
+    // ------------------------------------------------------------------ appearance
+
+    /**
+     * Runs one renderer operation on the thread allowed to touch this decoration's tracker.
+     *
+     * <p>{@code RiggedModelImpl.control}'s counterpart, with two differences that both follow from this
+     * layer rather than from taste. The placement is read per call, because on a regionised server the
+     * owning thread is a property of the chunk a position falls in and a decoration can be moved between
+     * regions — so an answer captured earlier would be about the wrong region for exactly as long as a
+     * move took. And no monitor is held across the call, for {@link #moveTo}'s stated reason: the
+     * renderer takes its own lock and sends packets, and holding ours across that would put a teardown
+     * behind a network buffer. Both fields it reads are volatile, so there is nothing to guard.
+     *
+     * <p>Gated through {@link #liveRendering()} rather than on the field alone, which is the half that
+     * matters: the rendering is visible from the moment it is opened, several steps before a spawn
+     * commits, so a tint that landed in that window would be written through a tracker a failing spawn is
+     * about to close.
+     *
+     * <p>A call on a decoration that has not spawned, or has stopped, is swallowed — {@code Model}'s
+     * documented rule for an operation a model cannot currently express, and the same thing the entity
+     * path does. A consumer cannot usefully order "spawn" against "tint" from another thread, so
+     * throwing would make a correct caller look wrong.
+     *
+     * @param work what to do to the live rendering
+     */
+    private void control(@NotNull Consumer<DecorationRendering> work) {
+        final DecorationRendering opened = liveRendering();
+        if (opened == null) {
+            return;
+        }
+        final DecorationPlacement at = this.placement;
+        if (this.anchor.isOwnedByCurrentThread(at)) {
+            work.accept(opened);
+            return;
+        }
+        // Re-read on arrival rather than handing the deferred body the reference resolved above. A
+        // teardown landing between the submit and the run would otherwise have this write a display
+        // field through a tracker that has already been released — which is the one failure the
+        // detach-then-close ordering exists to prevent, and it would arrive on the owning thread with
+        // nothing naming the call that caused it. The entity path's own control(..) re-checks for the
+        // same reason.
+        this.anchor.submit(at, () -> {
+            final DecorationRendering live = liveRendering();
+            if (live != null) {
+                work.accept(live);
+            }
+        });
+    }
+
+    // Thirteen of the fourteen setters follow, each routed to the rendering through control(..). The
+    // fourteenth is setRotation, which a decoration ignores on purpose and therefore keeps the inherited
+    // no-op rather than overriding it to nothing: the renderer reads a dummy tracker's rotation straight
+    // off its location, so getPlacement() is already the single writer, and a value set from outside
+    // would be undone by the next moveTo — including a move to the position it is already standing at.
+    // See Decoration's own declaration of it. Note that holdBoneRotation is NOT the same situation and
+    // is routed: it writes one BONE, through the pose rather than the renderer, and nothing else in this
+    // class touches an individual bone.
+
+    @Override
+    public void setScale(float scale) {
+        control(rendering -> rendering.setScale(scale));
+    }
+
+    @Override
+    public void setTint(int rgb) {
+        control(rendering -> rendering.setTint(rgb));
+    }
+
+    @Override
+    public void clearTint() {
+        control(DecorationRendering::clearTint);
+    }
+
+    @Override
+    public void setGlow(boolean glow) {
+        control(rendering -> rendering.setGlow(glow));
+    }
+
+    @Override
+    public void setGlowColor(int rgb) {
+        control(rendering -> rendering.setGlowColor(rgb));
+    }
+
+    @Override
+    public void setGlint(boolean glint) {
+        control(rendering -> rendering.setGlint(glint));
+    }
+
+    @Override
+    public void setBrightness(int blockLight, int skyLight) {
+        control(rendering -> rendering.setBrightness(blockLight, skyLight));
+    }
+
+    @Override
+    public void setViewRange(float blocks) {
+        control(rendering -> rendering.setViewRange(blocks));
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Every bone, and deliberately not the viewer list: a decoration that has been hidden this way is
+     * still held by whoever was shown it, still costs them the displays, and comes back without a
+     * re-spawn. {@link #hide(UUID)} is the other operation and it is not this one.
+     */
+    @Override
+    public void setVisible(boolean visible) {
+        control(rendering -> rendering.setVisible(visible));
+    }
+
+    @Override
+    public void setBoneVisible(@NotNull String boneName, boolean visible) {
+        Objects.requireNonNull(boneName, "boneName");
+        control(rendering -> rendering.setBoneVisible(boneName, visible));
+    }
+
+    @Override
+    public void setBoneTint(@NotNull String boneName, int rgb) {
+        Objects.requireNonNull(boneName, "boneName");
+        control(rendering -> rendering.setBoneTint(boneName, rgb));
+    }
+
+    @Override
+    public void clearBoneTint(@NotNull String boneName) {
+        Objects.requireNonNull(boneName, "boneName");
+        control(rendering -> rendering.clearBoneTint(boneName));
+    }
+
+    @Override
+    public void setBoneGlow(@NotNull String boneName, boolean glow) {
+        Objects.requireNonNull(boneName, "boneName");
+        control(rendering -> rendering.setBoneGlow(boneName, glow));
+    }
+
+    // ------------------------------------------------------------------ pose animations
+    //
+    // Deliberately not routed through control(..): a play is one compare-and-set of an immutable value and
+    // touches no tracker and no world, so a hop onto the owning thread would buy latency and a dropped
+    // call on a torn-down handle in exchange for nothing.
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>A fact about a loaded <em>file</em>, so it answers whether or not this handle has spawned. See
+     * {@code RiggedModelImpl} for why that matters to a caller validating content at bind.
+     */
+    @Override
+    public int poseAnimationLengthTicks(@NotNull String name) {
+        return this.animationSource.library().lengthTicks(name);
+    }
+
+    @Override
+    public boolean isPoseAnimationLooping(@NotNull String name) {
+        return this.animationSource.library().isLooping(name);
+    }
+
+    @Override
+    public boolean playPoseAnimation(@NotNull String name) {
+        final PoseAnimation animation = playable(name);
+        return animation != null && this.animations.play(animation);
+    }
+
+    @Override
+    public boolean playPoseAnimation(@NotNull String name, int priority) {
+        final PoseAnimation animation = playable(name);
+        return animation != null && this.animations.play(animation, priority);
+    }
+
+    /**
+     * The animation {@code name} denotes, or {@code null} if this decoration cannot play it: nothing is
+     * loaded under the name, or this handle has torn down. Honoured before {@link #spawn()}, where it is
+     * not, because the holder outlives the simulation.
+     */
+    private @Nullable PoseAnimation playable(@NotNull String name) {
+        if (isStopped()) {
+            return null;
+        }
+        return this.animationSource.library().get(name).orElse(null);
+    }
+
+    @Override
+    public boolean stopPoseAnimation(@NotNull String name) {
+        return this.animations.stop(name);
+    }
+
+    @Override
+    public int stopAllPoseAnimations() {
+        return this.animations.stopAll();
+    }
+
+    @Override
+    public boolean isPoseAnimationPlaying(@NotNull String name) {
+        return this.animations.isPlaying(name);
+    }
+
+    @Override
+    public @NotNull java.util.Set<String> playingPoseAnimations() {
+        return this.animations.playing();
+    }
+
     // ------------------------------------------------------------------ ambient field
 
     @Override
@@ -501,6 +792,131 @@ public final class DecorationImpl implements Decoration, DrivenDecoration, Culla
     /** This decoration's physics, or {@code null} if it is not spawned. */
     public @Nullable ModelSimulation simulation() {
         return this.simulation;
+    }
+
+    // ------------------------------------------------------------------ held bones
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Refused once this decoration has stopped, and honoured before it spawns: the holder outlives
+     * the simulation either way, so an angle set early is in force on the first step rather than lost.
+     */
+    @Override
+    public boolean holdBoneRotation(
+            @NotNull String boneName,
+            float pitchDegrees,
+            float yawDegrees,
+            float rollDegrees
+    ) {
+        // Model's, not Decoration's: a static interface method is not inherited by a subinterface.
+        Model.requireFiniteRotation(boneName, pitchDegrees, yawDegrees, rollDegrees);
+        if (isStopped()) {
+            return false;
+        }
+        final int bone = this.rig.indexOf(boneName).orElse(-1);
+        if (bone < 0) {
+            return false;
+        }
+        this.holds.hold(bone, pitchDegrees, yawDegrees, rollDegrees);
+        return true;
+    }
+
+    @Override
+    public boolean releaseBoneRotation(@NotNull String boneName) {
+        final int bone = this.rig.indexOf(boneName).orElse(-1);
+        return bone >= 0 && this.holds.release(bone);
+    }
+
+    @Override
+    public int releaseAllBoneRotations() {
+        return this.holds.releaseAll();
+    }
+
+    @Override
+    public boolean isBoneRotationHeld(@NotNull String boneName) {
+        final int bone = this.rig.indexOf(boneName).orElse(-1);
+        return bone >= 0 && this.holds.isHeld(bone);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The per-model hold's rules, verbatim: refused once this decoration has stopped, honoured
+     * before it spawns because the value outlives the binding, and absolute per call.
+     */
+    @Override
+    public boolean holdBoneRotation(
+            @NotNull Player viewer,
+            @NotNull String boneName,
+            float pitchDegrees,
+            float yawDegrees,
+            float rollDegrees
+    ) {
+        Model.requireFiniteRotation(boneName, pitchDegrees, yawDegrees, rollDegrees);
+        if (isStopped()) {
+            return false;
+        }
+        final int bone = this.rig.indexOf(boneName).orElse(-1);
+        if (bone < 0) {
+            return false;
+        }
+        if (this.viewerHolds.hold(viewer.getUniqueId(), bone, pitchDegrees, yawDegrees, rollDegrees)) {
+            publishViewerHolds();
+        }
+        return true;
+    }
+
+    @Override
+    public boolean releaseBoneRotation(@NotNull Player viewer, @NotNull String boneName) {
+        final int bone = this.rig.indexOf(boneName).orElse(-1);
+        if (bone < 0 || !this.viewerHolds.release(viewer.getUniqueId(), bone)) {
+            return false;
+        }
+        publishViewerHolds();
+        return true;
+    }
+
+    @Override
+    public int releaseAllBoneRotations(@NotNull Player viewer) {
+        final int released = this.viewerHolds.forget(viewer.getUniqueId());
+        if (released > 0) {
+            publishViewerHolds();
+        }
+        return released;
+    }
+
+    @Override
+    public boolean isBoneRotationHeld(@NotNull Player viewer, @NotNull String boneName) {
+        final int bone = this.rig.indexOf(boneName).orElse(-1);
+        return bone >= 0 && this.viewerHolds.isHeld(viewer.getUniqueId(), bone);
+    }
+
+    /** Where a consumer's held bone rotations are published. The same holder the simulation reads. */
+    public @NotNull BoneHoldHolder holds() {
+        return this.holds;
+    }
+
+    /**
+     * Where a consumer's <em>per-viewer</em> held bone rotations are published.
+     *
+     * <p>Unlike {@link #holds()} this is not read by the simulation: the emission pass is the only layer
+     * that can address one connection, so the value is pushed down to the render binding instead. See
+     * {@link #publishViewerHolds()}.
+     */
+    public @NotNull ViewerBoneHoldHolder viewerHolds() {
+        return this.viewerHolds;
+    }
+
+    /**
+     * Pushes the per-viewer holds down to the rendering. See {@code RiggedModelImpl}'s namesake for why
+     * both this and the post-bind push are needed, and why neither goes through the anchor's thread.
+     */
+    private void publishViewerHolds() {
+        final DecorationRendering opened = this.rendering;
+        if (opened != null) {
+            opened.viewerHolds(this.viewerHolds.current());
+        }
     }
 
     // ------------------------------------------------------------------ culling

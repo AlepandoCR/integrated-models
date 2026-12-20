@@ -109,6 +109,82 @@ class VehicleSteeringTest {
         );
     }
 
+    @Test
+    void theSteeredSideIsTheSameUnderEitherScheme() {
+        // The flip that makes this worth a method: the turn axis is in the yaw convention and the strafe
+        // axis is in the body frame, where left is positive. Both have to answer RIGHT for the
+        // right-hand key, or nothing downstream could read a side without knowing the scheme.
+        final RiderIntent right = RiderIntent.ofBits(RiderIntent.RIGHT_BIT);
+        final RiderIntent left = RiderIntent.ofBits(RiderIntent.LEFT_BIT);
+
+        assertAll(
+                () -> assertEquals(TurnSide.RIGHT,
+                        VehicleSteering.of(right, ControlScheme.TURNING).steeredSide()),
+                () -> assertEquals(TurnSide.LEFT,
+                        VehicleSteering.of(left, ControlScheme.TURNING).steeredSide()),
+                () -> assertEquals(TurnSide.RIGHT,
+                        VehicleSteering.of(right, ControlScheme.STRAFING).steeredSide()),
+                () -> assertEquals(TurnSide.LEFT,
+                        VehicleSteering.of(left, ControlScheme.STRAFING).steeredSide())
+        );
+    }
+
+    @Test
+    void noSteeredSideForNeitherKeyOrBoth() {
+        assertAll(
+                () -> assertEquals(TurnSide.NONE, steer(0).steeredSide()),
+                () -> assertEquals(TurnSide.NONE, steer(RiderIntent.FORWARD_BIT).steeredSide()),
+                () -> assertEquals(TurnSide.NONE,
+                        steer(RiderIntent.LEFT_BIT | RiderIntent.RIGHT_BIT).steeredSide(),
+                        "two opposing keys cancel before the side is taken"),
+                // And the jump key on its own is not a direction, which is the whole of requirement two.
+                () -> assertEquals(TurnSide.NONE, steer(RiderIntent.JUMP_BIT).steeredSide()),
+                () -> assertTrue(steer(RiderIntent.JUMP_BIT).jumping())
+        );
+    }
+
+    @Test
+    void neutralHasNoSteeredSideDespiteTheNegatedZero() {
+        // The hazard the canonical-zero fold exists for, asked of the new reading: the turn axis of a
+        // rider holding nothing is a negated zero, and a side taken from its sign bit would be LEFT.
+        assertAll(
+                () -> assertEquals(TurnSide.NONE, VehicleSteering.NEUTRAL.steeredSide()),
+                () -> assertEquals(VehicleSteering.NEUTRAL,
+                        VehicleSteering.of(RiderIntent.NONE, ControlScheme.TURNING)),
+                () -> assertEquals(TurnSide.NONE,
+                        VehicleSteering.of(RiderIntent.NONE, ControlScheme.TURNING).steeredSide())
+        );
+    }
+
+    @Test
+    void theFlightSchemeFillsTheSameAxesAsTurningBitForBit() {
+        // ControlScheme.FLIGHT adds no arithmetic: a flight stick puts left and right on the TURN axis
+        // exactly as a steering wheel does, and what differs is which layer reads the axes. Asserted as an
+        // equality over every combination of the five keys rather than over a chosen few, because the
+        // claim is "identical" and a sample could not establish it.
+        for (int bits = 0; bits < 128; bits++) {
+            final RiderIntent intent = RiderIntent.ofBits(bits);
+            assertEquals(VehicleSteering.of(intent, ControlScheme.TURNING),
+                    VehicleSteering.of(intent, ControlScheme.FLIGHT),
+                    "bits " + bits);
+        }
+    }
+
+    @Test
+    void aFlightStickKeepsTheJumpAndSprintKeysUnspent() {
+        // The drift and the boost are unreachable under FLIGHT by where the value is read rather than by
+        // being blanked here, so both flags stay readable for a consumer to bind to an airbrake or a gun.
+        final VehicleSteering stick = VehicleSteering.of(
+                RiderIntent.ofBits(RiderIntent.JUMP_BIT | RiderIntent.SPRINT_BIT),
+                ControlScheme.FLIGHT);
+        assertAll(
+                () -> assertTrue(stick.jumping()),
+                () -> assertTrue(stick.boosting()),
+                () -> assertEquals(0F, stick.strafe(), "no scheme but STRAFING fills that axis"),
+                () -> assertEquals(TurnSide.NONE, stick.steeredSide())
+        );
+    }
+
     private static VehicleSteering steer(int bits) {
         return VehicleSteering.of(RiderIntent.ofBits(bits), ControlScheme.TURNING);
     }

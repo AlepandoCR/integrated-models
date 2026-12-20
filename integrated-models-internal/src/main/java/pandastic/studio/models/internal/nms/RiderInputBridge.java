@@ -10,11 +10,12 @@ import pandastic.studio.models.api.vehicle.RiderIntent;
  *
  * <h2>Why this is not a Bukkit-level concern</h2>
  * The client sends its movement intent — forward, strafe, jump, sneak, sprint — as player input, and the
- * server keeps the latest value on the player. There is no event for "the rider is holding W": the input
- * arrives every client tick, and the event the platform does publish is edge-triggered, so a control
- * scheme built on it has to reconstruct held state from transitions and is wrong forever the first time
- * it misses one. Reading the retained value is both cheaper and the only way to see a held key rather
- * than a key transition.
+ * server keeps the latest value on the player. There is no event for "the rider is holding W": the client
+ * reports its input only when it <strong>changes</strong>, and the event the platform publishes is that
+ * same change — so a control scheme built on it has to reconstruct held state from transitions and is
+ * wrong forever the first time it misses one. Reading the retained value is both cheaper and the only
+ * way to see a held key rather than a key transition. It is also why nothing above may expire a held key
+ * on age: between two changes there is nothing to expire it with.
  *
  * <h2>The fact that shapes it</h2>
  * Rider input is <em>intent</em>, not motion. It says what the player wants, while the steering scheme,

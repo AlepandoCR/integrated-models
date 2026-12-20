@@ -1,5 +1,6 @@
 package pandastic.studio.models.internal.ai;
 
+import com.destroystokyo.paper.entity.Pathfinder;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
@@ -72,6 +73,20 @@ public final class EntityAiHost implements AiHost {
      * confinement argument the binding layer's sample buffer rests on.
      */
     private final @NotNull Location buffer = new Location(null, 0.0D, 0.0D, 0.0D);
+
+    /**
+     * A second buffer, for {@link #moveTo(AiPoint, double)}'s destination, confined the same way.
+     *
+     * <p>Separate from {@link #buffer} rather than shared, and the reason is not allocation: that one
+     * always holds <em>where the creature is</em>, filled by the platform, and every reader of this class
+     * treats it that way. One buffer holding the creature's position on some calls and a destination on
+     * others is the kind of reuse that reads correctly until somebody adds a line between two of them.
+     *
+     * <p>Safe to retain because the platform's path search reads coordinates out of it and keeps no
+     * reference — it builds a path of block positions — so the value is only needed for the duration of
+     * the call.
+     */
+    private final @NotNull Location destination = new Location(null, 0.0D, 0.0D, 0.0D);
 
     /**
      * @param plugin the plugin tasks are scheduled under, which is what lets the platform attribute and
@@ -183,6 +198,34 @@ public final class EntityAiHost implements AiHost {
         return new ArrayList<>(this.mob.getWorld().getNearbyPlayers(
                 centre, radiusBlocks,
                 candidate -> withinSphere(candidate, centreX, centreY, centreZ, squared)));
+    }
+
+    @Override
+    public boolean moveTo(@NotNull AiPoint destination, double speedMultiplier) {
+        Objects.requireNonNull(destination, "destination");
+        this.destination.setWorld(this.mob.getWorld());
+        this.destination.setX(destination.x());
+        this.destination.setY(destination.y());
+        this.destination.setZ(destination.z());
+        return this.mob.getPathfinder().moveTo(this.destination, speedMultiplier);
+    }
+
+    @Override
+    public boolean stopMoving() {
+        final Pathfinder pathfinder = this.mob.getPathfinder();
+        if (!pathfinder.hasPath()) {
+            // Asked once per tick per driven creature, and the common case: an intent with no move target
+            // must not cost a platform call that does nothing.
+            return false;
+        }
+        pathfinder.stopPathfinding();
+        return true;
+    }
+
+    @Override
+    public void lookAt(@NotNull AiPoint target) {
+        Objects.requireNonNull(target, "target");
+        this.mob.lookAt(target.x(), target.y(), target.z());
     }
 
     @Override

@@ -3,6 +3,7 @@ package pandastic.studio.models.internal.render;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
+import pandastic.studio.models.api.rig.AnimationOwnership;
 import pandastic.studio.models.api.pose.Pose;
 import pandastic.studio.models.api.rig.Rig;
 
@@ -210,7 +211,7 @@ class RigBindPoseTest {
         final Rig rig = RenderFixtures.rig("doll", "model").root("absent").build();
 
         final String message = assertThrows(IllegalStateException.class,
-                () -> RigBindPose.of(rig, doll(), 1F, new RenderSettings(1.0E-4F, 1, AnimationOwnership.RENDERER))).getMessage();
+                () -> RigBindPose.of(rig, doll(), 1F, new RenderSettings(1.0E-4F, 1, AnimationOwnership.RENDERER, RenderFixtures.VIEWER_CADENCE))).getMessage();
 
         assertAll(
                 () -> assertTrue(message.contains("[body] (+1 more)"),

@@ -368,6 +368,74 @@ class ConfigMapperTest {
     }
 
     @Test
+    void aPerViewerRateAboveTheClientTickRateIsRefused() {
+        // Same protocol ceiling as emissionHz, on its own key: a per-viewer packet is still a packet a
+        // display consumes once per client tick.
+        assertRefusedAt(mapRender(new RenderSettings() {
+            @Override
+            public int viewerEmissionHz() {
+                return 60;
+            }
+        }), ConfigFile.RENDER, "viewerEmissionHz");
+    }
+
+    @Test
+    void aPerViewerRateAboveThePoseRateIsRefused() {
+        // A per-viewer update is staged inside a pose emission and nowhere else, so a faster per-viewer
+        // rate would promise packets on passes that never happen.
+        assertRefusedAt(mapRender(new RenderSettings() {
+            @Override
+            public int emissionHz() {
+                return 5;
+            }
+
+            @Override
+            public int viewerEmissionHz() {
+                return 10;
+            }
+        }), ConfigFile.RENDER, "viewerEmissionHz");
+    }
+
+    @Test
+    void aPerViewerRateThatDoesNotDivideThePoseRateIsRefused() {
+        // 20 / 3 leaves a remainder, so the per-viewer interval would alternate between two lengths
+        // while the window — sized once from the rate — matched only one of them. Refused here rather
+        // than left to EmissionCadence, which would throw inside an emission after the reload had
+        // already been reported as applied.
+        assertRefusedAt(mapRender(new RenderSettings() {
+            @Override
+            public int emissionHz() {
+                return 20;
+            }
+
+            @Override
+            public int viewerEmissionHz() {
+                return 3;
+            }
+        }), ConfigFile.RENDER, "viewerEmissionHz");
+    }
+
+    @Test
+    void aPerViewerRateBelowThePoseRateIsAcceptedWhenItDivides() {
+        final ConfigMapper.Result result = mapRender(new RenderSettings() {
+            @Override
+            public int emissionHz() {
+                return 20;
+            }
+
+            @Override
+            public int viewerEmissionHz() {
+                return 5;
+            }
+        });
+
+        assertAll(
+                () -> assertTrue(result.isSuccess(),
+                        () -> "a clean submultiple must be legal: " + result.diagnostics()),
+                () -> assertEquals(5, result.snapshot().render().viewerEmissionHz()));
+    }
+
+    @Test
     void anInterpolationWindowBeyondTheResendIntervalIsRefused() {
         assertRefusedAt(mapRender(new RenderSettings() {
             @Override

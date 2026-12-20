@@ -10,7 +10,7 @@ import pandastic.studio.models.api.rig.Rig;
 import pandastic.studio.models.internal.render.AnimatedRotationSource;
 import pandastic.studio.models.internal.render.AnimatedRotations;
 import pandastic.studio.models.internal.render.AnimationDelta;
-import pandastic.studio.models.internal.render.AnimationOwnership;
+import pandastic.studio.models.api.rig.AnimationOwnership;
 
 import java.util.Arrays;
 

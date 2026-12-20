@@ -4,7 +4,7 @@ import org.jetbrains.annotations.NotNull;
 import pandastic.studio.core.service.api.config.ConfigFormat;
 import pandastic.studio.core.service.api.config.ConfigValue;
 import pandastic.studio.core.service.api.config.Configurable;
-import pandastic.studio.models.internal.render.AnimationOwnership;
+import pandastic.studio.models.api.rig.AnimationOwnership;
 
 /**
  * Declaration of {@code render.yml}: how often a pose leaves the server, and how little a bone has to
@@ -44,6 +44,35 @@ public interface RenderSettings {
      */
     @ConfigValue(comment = "Pose updates sent per second. Capped at the client tick rate of 20, above which extra packets are discarded unseen. Lower is cheaper and, with a matched window, looks identical.")
     default int emissionHz() {
+        return 10;
+    }
+
+    /**
+     * Per-viewer bone updates sent per second, to each viewer.
+     *
+     * <h2>Why this is a second rate and not {@link #emissionHz()}</h2>
+     * Because it is paid for differently. {@link #emissionHz()} buys one packet per <em>model</em>; this
+     * buys one per <em>viewer per model</em>, and the whole point of a per-viewer bone hold — a
+     * shopkeeper whose head turns toward whoever is looking at it — is that forty players each get their
+     * own answer. The protocol ceiling is the same twenty, for the same reason, and the window still
+     * covers the interval; what differs is the bill, so an operator who finds a crowded market square
+     * expensive can slow this down without slowing every model on the server down with it.
+     *
+     * <p>It must divide {@link #emissionHz()} and must not exceed it: a per-viewer pass happens inside a
+     * pose emission and nowhere else, so its interval is counted in pose emissions, and a rate that did
+     * not divide cleanly would make the interval alternate between two lengths while the interpolation
+     * window — sized once — covered only one of them. {@link ConfigMapper} refuses both rather than
+     * letting the cadence throw downstream, exactly as it does for {@code emissionHz} against
+     * {@code loopRateHz}.
+     *
+     * <p>Equal to {@link #emissionHz()} by default, which is the cheapest arrangement that is not also
+     * a reduction: a per-viewer hold then reaches its viewer on the same emission the rest of the model
+     * does, so nothing is held back and nothing extra is sent.
+     *
+     * @return the per-viewer emission rate, in hertz
+     */
+    @ConfigValue(comment = "Per-viewer bone updates sent per second, to each viewer. Only models a plugin is holding bones on per player pay this. Must divide emissionHz and not exceed it. Lowering it is how a crowded area gets cheaper without slowing every model down.")
+    default int viewerEmissionHz() {
         return 10;
     }
 
@@ -134,7 +163,7 @@ public interface RenderSettings {
      * force that is not.
      *
      * @return the policy's name
-     * @see pandastic.studio.models.internal.render.AnimationOwnership
+     * @see pandastic.studio.models.api.rig.AnimationOwnership
      */
     @ConfigValue(comment = "What to do with a bone the model's own animation clips keyframe (a rig file's animation-owned flag). renderer: never write it, so the authored clip plays untouched. compose: add our physics on top of the clip's live rotation (rotation only; the clip's position keyframes are not reproduced). override: write it absolutely and let the two writers race, which is the pre-3.6 behaviour and makes an animated bone flicker.")
     default @NotNull String animationOwnedBonePolicy() {

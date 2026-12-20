@@ -5,6 +5,7 @@ import pandastic.studio.models.api.decoration.DecorationPlacement;
 import pandastic.studio.models.api.pose.Pose;
 import pandastic.studio.models.api.render.PoseSink;
 import pandastic.studio.models.api.rig.Rig;
+import pandastic.studio.models.internal.sim.ViewerBoneHolds;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -31,6 +32,20 @@ final class FakeDecorationRendering implements DecorationRendering {
     private final @NotNull List<DecorationPlacement> moves = new ArrayList<>();
     private final @NotNull Set<UUID> spawned = new LinkedHashSet<>();
     private final @NotNull CountingSink sink = new CountingSink();
+
+    /** Every per-viewer hold value pushed down, in order. See {@link #viewerHolds(ViewerBoneHolds)}. */
+    private final @NotNull List<ViewerBoneHolds> viewerHolds = new ArrayList<>();
+
+    /**
+     * Every appearance call this rendering was handed, with its argument, in order.
+     *
+     * <p>With the argument rather than only the call name, which is the point: a boolean is the one
+     * argument a chain of delegations can discard while recording an identical call, so
+     * {@code "setGlow(false)"} and {@code "setGlow(true)"} have to be different entries or the test
+     * proves only that something was called. The list is also the ordering, because the thread hop
+     * means a call can be <em>deferred</em> rather than dropped and the two have to be told apart.
+     */
+    private final @NotNull List<String> appearance = new ArrayList<>();
 
     private boolean detached;
     private boolean closed;
@@ -95,6 +110,86 @@ final class FakeDecorationRendering implements DecorationRendering {
         return this.spawned.remove(viewer);
     }
 
+    @Override
+    public void viewerHolds(@NotNull ViewerBoneHolds holds) {
+        // Every value, in order, rather than only the latest: the claim worth defending is that an
+        // unchanged hold publishes NOTHING, and a field holding the last value cannot distinguish "not
+        // pushed" from "pushed again with the same contents".
+        this.viewerHolds.add(holds);
+    }
+
+    // ------------------------------------------------------- the appearance vocabulary
+
+    @Override
+    public void setScale(float scale) {
+        this.appearance.add("setScale(" + scale + ")");
+    }
+
+    @Override
+    public void setRotation(float pitchDegrees, float yawDegrees) {
+        this.appearance.add("setRotation(" + pitchDegrees + "," + yawDegrees + ")");
+    }
+
+    @Override
+    public void setTint(int rgb) {
+        this.appearance.add("setTint(" + Integer.toHexString(rgb) + ")");
+    }
+
+    @Override
+    public void clearTint() {
+        this.appearance.add("clearTint()");
+    }
+
+    @Override
+    public void setGlow(boolean glow) {
+        this.appearance.add("setGlow(" + glow + ")");
+    }
+
+    @Override
+    public void setGlowColor(int rgb) {
+        this.appearance.add("setGlowColor(" + Integer.toHexString(rgb) + ")");
+    }
+
+    @Override
+    public void setGlint(boolean glint) {
+        this.appearance.add("setGlint(" + glint + ")");
+    }
+
+    @Override
+    public void setBrightness(int blockLight, int skyLight) {
+        this.appearance.add("setBrightness(" + blockLight + "," + skyLight + ")");
+    }
+
+    @Override
+    public void setViewRange(float blocks) {
+        this.appearance.add("setViewRange(" + blocks + ")");
+    }
+
+    @Override
+    public void setVisible(boolean visible) {
+        this.appearance.add("setVisible(" + visible + ")");
+    }
+
+    @Override
+    public void setBoneVisible(@NotNull String boneName, boolean visible) {
+        this.appearance.add("setBoneVisible(" + boneName + "," + visible + ")");
+    }
+
+    @Override
+    public void setBoneTint(@NotNull String boneName, int rgb) {
+        this.appearance.add("setBoneTint(" + boneName + "," + Integer.toHexString(rgb) + ")");
+    }
+
+    @Override
+    public void clearBoneTint(@NotNull String boneName) {
+        this.appearance.add("clearBoneTint(" + boneName + ")");
+    }
+
+    @Override
+    public void setBoneGlow(@NotNull String boneName, boolean glow) {
+        this.appearance.add("setBoneGlow(" + boneName + "," + glow + ")");
+    }
+
     // ------------------------------------------------------------ test driving
 
     /** Makes every subsequent show fail, as it does for a player who just went offline. */
@@ -113,6 +208,16 @@ final class FakeDecorationRendering implements DecorationRendering {
     /** Who the renderer believes currently holds this decoration. */
     @NotNull Set<UUID> spawnedFor() {
         return Set.copyOf(this.spawned);
+    }
+
+    /** Every per-viewer hold value this rendering was handed, in order. */
+    @NotNull List<ViewerBoneHolds> viewerHolds() {
+        return List.copyOf(this.viewerHolds);
+    }
+
+    /** Every appearance call this rendering was handed, with its argument, in order. */
+    @NotNull List<String> appearance() {
+        return List.copyOf(this.appearance);
     }
 
     /** How many poses have been written, which is the bandwidth claim in one number. */

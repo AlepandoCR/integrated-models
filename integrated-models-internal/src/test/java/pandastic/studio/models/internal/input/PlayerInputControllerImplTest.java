@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -34,6 +35,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * believes in and does not get, a step that reads its configuration twice and judges one input against
  * two generations of it, and a player who disconnects mid-key and keeps driving. Each of those has a
  * test and each is the reason the corresponding code is shaped the way it is.
+ *
+ * <h2>And the one that was asserted backwards</h2>
+ * There used to be a test here called {@code stalenessStopsADroppedConnection}. It pressed one key,
+ * advanced the clock past a configured window and asserted that the input had gone idle — which is
+ * exactly the defect rather than the guarantee, because a held key publishes once and then nothing, so
+ * the clock it was advancing past was the age of the last <em>change</em>. A rider holding forward and
+ * left lost throttle, steering and boost a second and a half in. It is replaced by the three tests
+ * under "how long a held key lasts", each of which the old code fails: the input survives twenty times
+ * that window, a re-observation of the same keys publishes nothing and is still live, and a hold
+ * threshold is reached by holding a key rather than by pressing a different one. The disconnect it was
+ * aiming at is asserted by {@link #aDepartedPlayerIsIdle()}, from a snapshot one nanosecond old.
  */
 @DisplayName("PlayerInputControllerImpl")
 final class PlayerInputControllerImplTest {
@@ -74,8 +86,10 @@ final class PlayerInputControllerImplTest {
                 InputKey.SPRINT.mask() | InputKey.JUMP.mask());
         assertEquals(List.of("sprint+jump"), fired);
 
-        // Still matching, inside the repeat interval: no second dispatch. Without this gate a held
-        // combination would fire on every client tick.
+        // Still matching — a third key arrived, which is a new publication the chord is indifferent to
+        // — and inside the repeat interval, so no second dispatch. Note what makes this test possible:
+        // a *change*. A player holding sprint and jump perfectly still produces no publication at all,
+        // which is why the repeat interval is a bound on a run of changes and not a timer.
         controller.movement(delivery(player, NOW + 2L * MILLISECOND),
                 InputKey.SPRINT.mask() | InputKey.JUMP.mask() | InputKey.SNEAK.mask());
         assertEquals(1, fired.size());
@@ -352,17 +366,54 @@ final class PlayerInputControllerImplTest {
         assertSame(first.tuning(), controller.tuning());
         assertSame(first.tuning(), controller.tuning());
 
-        final InputTuning replacement = InputTuning.ofMillis(10L, 20L, 30L, 40L);
+        final InputTuning replacement = InputTuning.ofMillis(10L, 20L, 30L);
         settings.publish(InputFixtures.withTuning(replacement));
 
         assertSame(replacement, controller.tuning());
     }
 
+    // ----------------------------------------------------------- how long a held key lasts
+
+    /** Twenty times the staleness window that used to be here, which is the figure that matters. */
+    private static final long LONGER_THAN_THE_OLD_WINDOW = 30_000L * MILLISECOND;
+
     @Test
-    @DisplayName("a snapshot older than the staleness window reads as idle")
-    void stalenessStopsADroppedConnection() {
-        // A client that goes away mid-key never sends the release, so without this a vehicle would be
-        // driven by a player who is no longer connected.
+    @DisplayName("a chord held with nothing else happening stays held, with no time limit")
+    void aHeldChordNeverExpires() {
+        // The owner's bug, verbatim: "presiono w y a, luego de ese tiempo, el input deja de leerse".
+        // There used to be a 1.5-second staleness window here and this is what it did — a rider holding
+        // two keys perfectly still lost both, because the age it measured was the age of the last
+        // *change* and holding a key changes nothing. Half a minute is twenty times that window and is
+        // an ordinary straight on a race track.
+        final InputFixtures.ManualClock clock = new InputFixtures.ManualClock();
+        final PlayerInputControllerImpl controller = new PlayerInputControllerImpl(
+                InputSettingsSource.fixed(InputFixtures.defaults()), clock,
+                RegionDispatcher.inline(), InputFaultSink.ignoring(), EVERYTHING, null);
+        final Player player = InputFixtures.player("rider");
+        final int forwardAndLeft = InputKey.FORWARD.mask() | InputKey.LEFT.mask();
+
+        clock.set(NOW);
+        controller.movement(delivery(player, NOW), forwardAndLeft);
+
+        clock.advance(LONGER_THAN_THE_OLD_WINDOW);
+
+        final InputSnapshot held = controller.snapshot(player);
+        assertAll(
+                () -> assertTrue(held.isDown(InputKey.FORWARD), "forward is still down; nobody let go"),
+                () -> assertTrue(held.isDown(InputKey.LEFT), "and so is left"),
+                () -> assertEquals(LONGER_THAN_THE_OLD_WINDOW, held.heldNanos(InputKey.FORWARD),
+                        "a poll is stamped at the read, so the hold duration grows while nothing"
+                                + " arrives — measured against the publication it would read zero")
+        );
+    }
+
+    @Test
+    @DisplayName("repeating the identical observation keeps the input live without publishing")
+    void aRedundantObservationIsStillLive() {
+        // The mechanism underneath the bug, and the reason no value of the old window could have fixed
+        // it: an observation whose state equals the published one is dropped before it reaches a
+        // timestamp, so even a client that resent its input every tick could not have refreshed the
+        // clock. Both capture sources do exactly this on every movement change.
         final InputFixtures.ManualClock clock = new InputFixtures.ManualClock();
         final PlayerInputControllerImpl controller = new PlayerInputControllerImpl(
                 InputSettingsSource.fixed(InputFixtures.defaults()), clock,
@@ -371,11 +422,44 @@ final class PlayerInputControllerImplTest {
 
         clock.set(NOW);
         controller.movement(delivery(player, NOW), InputKey.FORWARD.mask());
-        assertTrue(controller.snapshot(player).isDown(InputKey.FORWARD));
+        for (long elapsed = MILLISECOND; elapsed <= LONGER_THAN_THE_OLD_WINDOW;
+                elapsed += 50L * MILLISECOND) {
+            clock.set(NOW + elapsed);
+            assertFalse(controller.movement(delivery(player, NOW + elapsed), InputKey.FORWARD.mask()),
+                    "an unchanged observation publishes nothing, which is what makes the publication"
+                            + " time useless as evidence that the player is still there");
+        }
 
-        clock.advance(InputFixtures.defaults().tuning().staleAfterNanos() + 1L);
+        final InputSnapshot held = controller.snapshot(player);
+        assertAll(
+                () -> assertTrue(held.isDown(InputKey.FORWARD)),
+                () -> assertEquals(1L, held.sequence(),
+                        "one publication for one press, however many times it was re-observed")
+        );
+    }
 
-        assertSame(InputSnapshot.IDLE, controller.snapshot(player));
+    @Test
+    @DisplayName("a hold threshold is reached by holding the key, not by pressing something else")
+    void aHoldIsReachedByWaiting() {
+        // The same frozen clock seen from the combination side. Evaluated against the publication a
+        // hold(FORWARD) could only ever match if some *other* input changed late enough, so a player
+        // who simply held forward never reached the threshold at all.
+        final InputFixtures.ManualClock clock = new InputFixtures.ManualClock();
+        final PlayerInputControllerImpl controller = new PlayerInputControllerImpl(
+                InputSettingsSource.fixed(InputFixtures.defaults()), clock,
+                RegionDispatcher.inline(), InputFaultSink.ignoring(), EVERYTHING, null);
+        final Player player = InputFixtures.player("rider");
+        final InputCombination hold = InputCombination.hold(InputKey.FORWARD);
+
+        clock.set(NOW);
+        controller.movement(delivery(player, NOW), InputKey.FORWARD.mask());
+        assertFalse(hold.matches(controller.snapshot(player), controller.tuning()),
+                "it has just gone down");
+
+        clock.advance(InputFixtures.defaults().tuning().holdThresholdNanos() + 1L);
+
+        assertTrue(hold.matches(controller.snapshot(player), controller.tuning()),
+                "the key has now been down for longer than the configured threshold");
     }
 
     @Test
@@ -388,12 +472,24 @@ final class PlayerInputControllerImplTest {
     }
 
     @Test
-    @DisplayName("forgetting a player drops the published state")
-    void forgetting() {
-        final PlayerInputControllerImpl controller = controller(EVERYTHING, null);
+    @DisplayName("a player who left reads as idle however recent their input was")
+    void aDepartedPlayerIsIdle() {
+        // The other half of what replaced the staleness window, and the half that makes it sound: the
+        // discriminator is whether the player is still here, not how old their last packet is. Here the
+        // input is one nanosecond old — fresher than any window would have required — and it still goes
+        // away, because the player did. InputRuntime calls this from the quit handler, which the
+        // platform fires for a clean quit, a kick and a keep-alive timeout alike.
+        final InputFixtures.ManualClock clock = new InputFixtures.ManualClock();
+        final PlayerInputControllerImpl controller = new PlayerInputControllerImpl(
+                InputSettingsSource.fixed(InputFixtures.defaults()), clock,
+                RegionDispatcher.inline(), InputFaultSink.ignoring(), EVERYTHING, null);
         final Player player = InputFixtures.player("rider");
 
+        clock.set(NOW);
         controller.movement(delivery(player, NOW), InputKey.FORWARD.mask());
+        assertTrue(controller.snapshot(player).isDown(InputKey.FORWARD));
+
+        clock.set(NOW + 1L);
         controller.forget(player.getUniqueId());
 
         assertSame(InputSnapshot.IDLE, controller.snapshot(player));

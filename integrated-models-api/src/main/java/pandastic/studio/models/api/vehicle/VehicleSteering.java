@@ -28,14 +28,21 @@ import java.util.Objects;
  * then stop existing. {@link RiderIntent#sneak()} stays readable for a caller that cancels the dismount
  * and wants to bind it anyway; this layer does not pretend to own it.
  *
- * @param throttle  along the vehicle's facing, {@code -1} full reverse to {@code +1} full ahead
+ * @param throttle  along the vehicle's facing, {@code -1} full reverse to {@code +1} full ahead. Under
+ *                  {@link ControlScheme#FLIGHT} this axis is the <em>elevator</em> and the aircraft's
+ *                  power comes from {@link Vehicle#stokeMotor(float)} instead; see that scheme
  * @param strafe    along the vehicle's left, {@code -1} full right to {@code +1} full left. Always zero
- *                  under {@link ControlScheme#TURNING}
+ *                  under every scheme but {@link ControlScheme#STRAFING}
  * @param turn      {@code -1} full left to {@code +1} full right, measured the way Minecraft yaw grows.
- *                  Always zero under {@link ControlScheme#STRAFING}
+ *                  Always zero under {@link ControlScheme#STRAFING}, and the <em>aileron</em> under
+ *                  {@link ControlScheme#FLIGHT}
  * @param boosting  the sprint key is held, so the profile's boost multiplier applies
- * @param jumping   the jump key is held. Carried rather than consumed: vertical motion belongs to the
- *                  root entity's own physics, so what a jump does is the owning plugin's decision
+ * @param jumping   the jump key is held. Carried rather than consumed for every vehicle whose profile
+ *                  does not {@link VehicleProfile#drifts()} — vertical motion belongs to the root
+ *                  entity's own physics, so what a jump does is the owning plugin's decision. A profile
+ *                  that <em>does</em> drift reads it as the drift key, together with a steering key; see
+ *                  {@link #steeredSide()}. Either way the flag stays readable, so a consumer can bind it
+ *                  as well
  */
 public record VehicleSteering(
         float throttle,
@@ -81,10 +88,16 @@ public record VehicleSteering(
         // so turning left is a *decrease* and the sign has to flip.
         final float sideways = axis(intent.left(), intent.right());
 
+        // Both conditions are "is this the strafing scheme", which is what admits ControlScheme.FLIGHT
+        // without a third arm: a flight stick puts left and right on the turn axis exactly as a steering
+        // wheel does, and what differs is which layer reads the axes rather than how they are filled. See
+        // ControlScheme.FLIGHT. Over the two constants that existed before it, this is identical
+        // arithmetic to the pair of equalities it replaces.
+        final boolean strafing = scheme == ControlScheme.STRAFING;
         return new VehicleSteering(
                 throttle,
-                scheme == ControlScheme.STRAFING ? sideways : 0F,
-                scheme == ControlScheme.TURNING ? -sideways : 0F,
+                strafing ? sideways : 0F,
+                strafing ? 0F : -sideways,
                 intent.sprint(),
                 intent.jump());
     }
@@ -93,6 +106,36 @@ public record VehicleSteering(
     @Contract(pure = true)
     public boolean isNeutral() {
         return this.throttle == 0F && this.strafe == 0F && this.turn == 0F;
+    }
+
+    /**
+     * Which way the rider is steering, whichever axis their scheme puts it on.
+     *
+     * <h2>Why this is a derivation and not a fourth component</h2>
+     * Because it is a <em>reading</em> of the two axes that are already here, and a component would be a
+     * second place the same fact lived. Everything that makes the answer interesting has happened by the
+     * time this is asked: {@link #of} has already zeroed whichever axis the scheme does not use and has
+     * already cancelled two opposing keys to nothing, so this is one of two fields being looked at in a
+     * fixed order with no scheme to consult. A stored side would also be a thing a hand-built steering
+     * could set inconsistently with its own axes.
+     *
+     * <h2>The sign flip, which is the whole of the arithmetic</h2>
+     * {@link TurnSide} is in the yaw convention, so {@link #turn()} passes straight through — turning
+     * right is a positive turn and a {@link TurnSide#RIGHT}. {@link #strafe()} is in the <em>body</em>
+     * frame, where the vehicle's left is positive, so it is negated: sliding left is going left. The
+     * result is that a rider pressing the right-hand key gets {@link TurnSide#RIGHT} under either scheme,
+     * which is the only answer that lets anything downstream read a side without knowing how the vehicle
+     * is controlled.
+     *
+     * @return the side being steered to, or {@link TurnSide#NONE} for neither key, both keys, or a
+     *         scheme whose steering axis is not being touched
+     */
+    @Contract(pure = true)
+    public @NotNull TurnSide steeredSide() {
+        if (this.turn != 0F) {
+            return TurnSide.ofSign(this.turn);
+        }
+        return TurnSide.ofSign(-this.strafe);
     }
 
     /**

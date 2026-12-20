@@ -4,6 +4,7 @@ import org.bukkit.entity.Player;
 import org.jetbrains.annotations.Contract;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.joml.Vector3f;
 import pandastic.studio.models.api.input.InputSnapshot;
 import pandastic.studio.models.api.input.InputState;
 import pandastic.studio.models.api.rig.Rig;
@@ -106,6 +107,13 @@ public final class VehicleSeats {
     /** Reused by the follow step: the locator's offset, then the carrier's position. */
     private final @NotNull SeatSample locatorSample = new SeatSample();
     private final @NotNull SeatSample carrierSample = new SeatSample();
+
+    /**
+     * Reused by {@link #rollLocator}, for the reason the two samples above are reused: one of these per
+     * occupied seat per control step would be an allocation on a path {@code VehicleStepCostTest} exists
+     * to keep empty. Written and read only on the thread that owns the root entity.
+     */
+    private final @NotNull Vector3f rollScratch = new Vector3f();
 
     /** Published whole by the owning thread; read from anywhere. */
     private volatile @NotNull SeatChart chart = SeatChart.EMPTY;
@@ -233,6 +241,44 @@ public final class VehicleSeats {
             @NotNull VehicleSample root,
             @NotNull SeatSettings settings
     ) {
+        return mount(rider, seatIndex, root, settings, 0F, 0F);
+    }
+
+    /**
+     * Seats {@code rider}, placing the carrier on a model that is sitting at an attitude.
+     *
+     * <p>The same arrangement {@link #follow(VehicleSample, SeatSettings, float, float)} explains: the
+     * carrier is spawned where the rider is going to sit, so a vehicle that is already leaning has to
+     * spawn it on the leaning seat. Getting that wrong costs one step of visible drop rather than a
+     * standing error, which is why the four-argument form above is a legitimate call for a caller with no
+     * attitude to report — but the vehicle has one, and it passes it.
+     *
+     * <h2>There is deliberately no vertical carry here, unlike on the follow pass</h2>
+     * Boarding happens <em>between</em> control steps, and the only ground reading available there is the
+     * one left in the vehicle's sample by the previous step's re-read — which is taken after that step's
+     * own in-place write and is therefore this layer's own answer handed back rather than the platform's
+     * (see {@link VehicleSample#onGround()}). A mount cannot honestly ask whether the root is falling, so
+     * it does not pretend to: a rider who boards a vehicle that is in the air is one tick of its fall
+     * speed out of the seat until the next follow pass, which is bounded and self-correcting. The roll is
+     * different in exactly the way that matters — it is read from the attitude the caller is holding, and
+     * it does <strong>not</strong> correct itself, because a vehicle that keeps leaning keeps the error.
+     *
+     * @param rider        who to seat
+     * @param seatIndex    the seat to put them in, or {@link #ANY_SEAT} for the lowest free one
+     * @param root         the root entity's position and heading, as this step read them
+     * @param settings     where the carrier type and its vertical trim come from
+     * @param pitchDegrees the model's pitch
+     * @param rollDegrees  the model's roll, right side down positive
+     * @return what happened, including which seat when it worked
+     */
+    public @NotNull BoardingResult mount(
+            @NotNull Player rider,
+            int seatIndex,
+            @NotNull VehicleSample root,
+            @NotNull SeatSettings settings,
+            float pitchDegrees,
+            float rollDegrees
+    ) {
         Objects.requireNonNull(rider, "rider");
         Objects.requireNonNull(root, "root");
         Objects.requireNonNull(settings, "settings");
@@ -254,6 +300,7 @@ public final class VehicleSeats {
         if (!chosen.resolution.requireAnchor().readInto(this.locatorSample)) {
             return BoardingResult.of(BoardingOutcome.MODEL_GONE, chosen.seat);
         }
+        rollLocator(root.yawDegrees(), pitchDegrees, rollDegrees);
         final double x = root.x() + this.locatorSample.x()
                 + offsetWorldX(root.yawDegrees(), chosen.offsetX(), chosen.offsetZ());
         final double y = root.y() + this.locatorSample.y()
@@ -411,6 +458,25 @@ public final class VehicleSeats {
      * through {@link #driverInput()} and the per-seat listeners through {@link #forEachOccupied} — then
      * read the stored values, so one step is one read per rider. Owning thread only.
      *
+     * <h2>A rider who is no longer on the server is read as nothing</h2>
+     * This is half of what replaced the input layer's staleness window in 2.0.0, and it is the half that
+     * is about this vehicle rather than about the player's publication history. A client that drops
+     * mid-key never sends the release, so the question "is anybody at the controls" has to be asked of
+     * something other than the input: it is asked of the <em>connection</em> here and of the
+     * <em>seat</em> in {@link #follow}, and both of those can tell a departed player from a still one
+     * where no duration could.
+     *
+     * <p>{@link Player#isOnline()} is a lookup in the platform's player map, which is a concurrent map —
+     * so it is legal and cheap from the region that owns this vehicle rather than the one that owned the
+     * rider. It is deliberately redundant with the quit handler that drops the player's published input
+     * (see {@code InputRuntime}); what it buys is that the redundancy is on <em>this</em> thread, so no
+     * ordering between a disconnect and this step can leave a ghost steering.
+     *
+     * <p>What it does <strong>not</strong> cover is a rider who merely <em>died</em>: they are still
+     * online, and the server does not dismount them until they respawn, so neither this test nor the
+     * seat check in {@link #follow} notices. What covers that is the input layer dropping their
+     * published state at the death, which is therefore not a belt-and-braces handler but the only one.
+     *
      * @param inputs where a rider's input comes from
      */
     public void readInputs(@NotNull RiderInputSource inputs) {
@@ -424,7 +490,10 @@ public final class VehicleSeats {
             }
             final InputSnapshot previous = slot.input;
             slot.previousState = previous == null ? InputState.NONE : previous.state();
-            slot.input = inputs.snapshot(rider);
+            // Idle rather than null, so this step still reports the seat as occupied and still delivers
+            // the release of everything they were holding; the follow pass below is what gives the seat
+            // up, because it is the half that owns the carrier and knows how to put a rider down.
+            slot.input = rider.isOnline() ? inputs.snapshot(rider) : InputSnapshot.IDLE;
         }
     }
 
@@ -481,11 +550,97 @@ public final class VehicleSeats {
      * @param settings the thresholds this step is decided against
      */
     public void follow(@NotNull VehicleSample root, @NotNull SeatSettings settings) {
+        follow(root, settings, 0F, 0F, 0.0D);
+    }
+
+    /**
+     * Keeps every occupied seat on its locator, with the model's attitude taken into account.
+     *
+     * <h2>Why the roll has to be passed in</h2>
+     * A locator sample arrives from the renderer with the model's <em>pitch and yaw</em> already applied,
+     * because those two are the renderer's own whole-model rotation and it knows about them. The roll is
+     * not: it is this plugin's own, folded into the per-bone transforms inside the pose sink, which is
+     * where the renderer's position arithmetic cannot see it. So a banking vehicle rolled its hull around
+     * riders who stayed on the level axis.
+     *
+     * <p>Which was not cosmetic at the angles this layer now reaches. A seat point {@code h} blocks above
+     * the model origin sweeps {@code 2h·sin(θ/2)} as the model rolls through {@code θ}, so the sled's
+     * driver locator at 1.19 blocks was 0.29 blocks out of its seat at the ordinary 14-degree lean and is
+     * 0.57 at a 28-degree drift — more than half a block, out to the side and above a deck that has
+     * tilted away underneath them.
+     *
+     * <p>This form supplies <strong>no vertical carry</strong>, which is the identity and is what a
+     * vehicle standing on something passes: see
+     * {@link #follow(VehicleSample, SeatSettings, float, float, double)}. It is kept rather than folded
+     * into that one for the reason the two-argument form above is — an attitude and a pending fall are
+     * separate facts, and a caller that has one and not the other should not have to invent the other.
+     *
+     * @param root         the root entity's position and heading, as this step read them
+     * @param settings     where the follow deadband and the step ceiling come from
+     * @param pitchDegrees the model's pitch, which the locator sample already carries and which is
+     *                     therefore needed only to express the roll in the right frame
+     * @param rollDegrees  the model's roll, right side down positive. Zero is the whole of the previous
+     *                     behaviour and costs one comparison
+     */
+    public void follow(
+            @NotNull VehicleSample root,
+            @NotNull SeatSettings settings,
+            float pitchDegrees,
+            float rollDegrees
+    ) {
+        follow(root, settings, pitchDegrees, rollDegrees, 0.0D);
+    }
+
+    /**
+     * Keeps every occupied seat on its locator, on a vehicle whose root is about to move vertically.
+     *
+     * <h2>Why the vertical carry has to be passed in too, and it is a different reason from the roll</h2>
+     * The roll is a frame the renderer cannot report. This one is a <em>clock</em>: {@code root} is the
+     * reading the control step took before the root's own physics tick, and on this platform the entity
+     * schedulers run before the entities do. So on any step where the root's own physics is going to move
+     * it — which is every step of a flight and no step of ordinary driving — the hull ends the tick
+     * somewhere this reading does not describe, while a carrier has gravity switched off and sits exactly
+     * where this pass put it.
+     *
+     * <p>It is a standing offset rather than a drift, and it is the current fall speed: a rider on a
+     * vehicle driven off a cliff <strong>floats</strong> above the hull by 0.08 blocks on the first
+     * airborne tick, 0.59 after a two-block drop, 0.91 after five blocks and 3.92 at terminal velocity; a
+     * rider on one thrown upward sinks into the deck by the climb speed instead. For scale, the roll
+     * displacement this method already corrects is 0.57 blocks at the sled's deepest drift lean. See
+     * {@link VehicleHost#verticalVelocityBlocksPerTick()} for the platform ordering it is derived from.
+     *
+     * <h2>How the two corrections compose, because the order is not free</h2>
+     * The roll is a <em>rotation of the locator</em> about the model's own forward axis and the carry is a
+     * <em>translation of the whole model</em> along the world's y. So the carry is deliberately
+     * <strong>not</strong> conjugated through the heading the way {@link #rollLocator} conjugates the
+     * roll: rotating it would be claiming the root's pending fall is a point on the model, and a leaning
+     * vehicle would then carry its riders sideways as it fell. The two are applied to different terms of
+     * one sum — the carry beside {@code root.y()}, the roll inside the locator — which is why they can be
+     * read in either order and only one of them needs a frame.
+     *
+     * @param root                    the root entity's position and heading, as this step read them
+     * @param settings                where the follow deadband and the step ceiling come from
+     * @param pitchDegrees            the model's pitch; see the four-argument form
+     * @param rollDegrees             the model's roll, right side down positive
+     * @param rootVerticalCarryBlocks how far the root's own physics is about to move it vertically, in
+     *                                blocks, or zero on a step where it is not going to move at all —
+     *                                which is the whole of the previous behaviour and is what a grounded
+     *                                step passes, because a supported root has a pending fall velocity
+     *                                its own collision is about to discard
+     */
+    public void follow(
+            @NotNull VehicleSample root,
+            @NotNull SeatSettings settings,
+            float pitchDegrees,
+            float rollDegrees,
+            double rootVerticalCarryBlocks
+    ) {
         Objects.requireNonNull(root, "root");
         Objects.requireNonNull(settings, "settings");
         boolean changed = false;
         for (final Slot slot : this.slots) {
-            changed |= followOne(slot, root, settings);
+            changed |= followOne(
+                    slot, root, settings, pitchDegrees, rollDegrees, rootVerticalCarryBlocks);
         }
         if (changed) {
             publish();
@@ -498,7 +653,10 @@ public final class VehicleSeats {
     private boolean followOne(
             @NotNull Slot slot,
             @NotNull VehicleSample root,
-            @NotNull SeatSettings settings
+            @NotNull SeatSettings settings,
+            float pitchDegrees,
+            float rollDegrees,
+            double rootVerticalCarryBlocks
     ) {
         final SeatCarrier carrier = slot.carrier;
         if (carrier == null) {
@@ -552,9 +710,13 @@ public final class VehicleSeats {
         }
 
         final float yaw = root.yawDegrees();
+        rollLocator(yaw, pitchDegrees, rollDegrees);
         final double targetX = root.x() + this.locatorSample.x()
                 + offsetWorldX(yaw, slot.offsetX(), slot.offsetZ());
-        final double targetY = root.y() + this.locatorSample.y()
+        // The carry sits beside root.y() and not inside the locator term, because it is where the hull is
+        // going rather than a point on it. Zero on every grounded step, so an ordinary vehicle computes
+        // the identical double it always did.
+        final double targetY = root.y() + rootVerticalCarryBlocks + this.locatorSample.y()
                 + slot.offsetY() + settings.carrierOffsetYBlocks();
         final double targetZ = root.z() + this.locatorSample.z()
                 + offsetWorldZ(yaw, slot.offsetX(), slot.offsetZ());
@@ -692,6 +854,54 @@ public final class VehicleSeats {
             occupants.add(new SeatOccupant(slot.seat, null, slot.isUsable()));
         }
         return new SeatOccupancy(occupants);
+    }
+
+    /**
+     * Rolls {@link #locatorSample} about the model's forward axis, in place.
+     *
+     * <h2>The frames, and why there are five rotations rather than one</h2>
+     * The sample arrives in <em>world</em> axes: the renderer's own {@code worldPosition} has already
+     * applied the whole-model rotation it knows about, which is the pitch and the yaw. Our roll composes
+     * <em>inside</em> that rotation — the client evaluates {@code R_yaw · R_pitch · R_roll · p_model}, and
+     * {@code BodyRoll} documents why that order is the right one — so what has to be applied to a world
+     * vector is the roll conjugated back into the same place:
+     *
+     * <pre>
+     *   p' = R · R_roll · R⁻¹ · p   with   R = R_y(−yaw) · R_x(−pitch)
+     * </pre>
+     *
+     * which is the model's forward axis expressed in world coordinates, rotated about by the bank angle.
+     * Written out as five in-place rotations of one reused vector: no allocation, and no trigonometry at
+     * all for the common case, because a level model returns on the first comparison.
+     *
+     * <p>What this deliberately does <strong>not</strong> roll is the seat's own configured offset. That
+     * one is authored in the model's horizontal frame and has only ever been yaw-rotated — not pitched
+     * either — because it is a nudge within the deck rather than a point on the model. The locator is the
+     * term that carries the height, and therefore the term the roll actually moves.
+     *
+     * @param yawDegrees   the vehicle's heading, which is also the yaw the sample was taken under
+     * @param pitchDegrees the model's pitch, likewise
+     * @param rollDegrees  the roll to apply, right side down positive
+     */
+    private void rollLocator(float yawDegrees, float pitchDegrees, float rollDegrees) {
+        if (rollDegrees == 0F) {
+            return;
+        }
+        final float yaw = (float) (yawDegrees * DEGREES_TO_RADIANS);
+        final float pitch = (float) (pitchDegrees * DEGREES_TO_RADIANS);
+        final float roll = (float) (rollDegrees * DEGREES_TO_RADIANS);
+        this.rollScratch
+                .set((float) this.locatorSample.x(),
+                        (float) this.locatorSample.y(),
+                        (float) this.locatorSample.z())
+                // Read bottom to top as matrices: R_y(-yaw) · R_x(-pitch) · R_z(roll) · R_x(pitch) ·
+                // R_y(yaw), because each call left-multiplies the vector it is applied to.
+                .rotateY(yaw)
+                .rotateX(pitch)
+                .rotateZ(roll)
+                .rotateX(-pitch)
+                .rotateY(-yaw);
+        this.locatorSample.set(this.rollScratch.x, this.rollScratch.y, this.rollScratch.z);
     }
 
     /**

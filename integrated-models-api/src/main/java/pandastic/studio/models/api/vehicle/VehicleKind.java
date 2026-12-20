@@ -88,7 +88,28 @@ public enum VehicleKind {
         return this.climbsSteps;
     }
 
-    /** Whether this kind takes its pitch and roll from the surface beneath it. */
+    /**
+     * Whether this kind takes its pitch and roll from the surface beneath it.
+     *
+     * <h2>It also decides whether this kind can be in the air at all</h2>
+     * Having a surface to lie along is the same property as having one to <em>leave</em>, so this is what
+     * gates {@link Vehicle#isAirborne()} and, through it, the control step's hold on both translational
+     * speeds while a vehicle is off the ground. A kind that answers {@code false} is never judged
+     * airborne, however the platform's own support flag on its root reads.
+     *
+     * <p>That is a correctness requirement rather than a conservatism, and it is the one consequence of
+     * this method a consumer picking a kind should know: a {@link #FLYER} and a {@link #SUBMARINE} hold
+     * their altitude by travelling, so a root carrying one is unsupported for its entire life. Judged
+     * airborne it would keep its speed for ever — {@link VehicleProfile#frictionPerTick()} is the only
+     * thing that slows a flyer whose rider has let go, and it would never be read again.
+     *
+     * <p>It gates {@link TerrainResponse#launchEfficiency()} as well, and that needs no second
+     * condition: a launch fires on the step a kind <em>becomes</em> airborne, so a kind that is never
+     * airborne never launches. The grade a launch is computed from is the same grade
+     * {@link TerrainResponse#slopePitchDegrees()} is scaled by, which this method already gates, so a
+     * non-ground kind's is zero twice over — which is why there is no {@code flyerLaunchEfficiency}
+     * anywhere and why one would be a key nothing reads.
+     */
     public boolean followsSlope() {
         return this.followsSlope;
     }

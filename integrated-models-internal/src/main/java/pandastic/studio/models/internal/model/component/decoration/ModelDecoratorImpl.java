@@ -6,13 +6,22 @@ import org.jetbrains.annotations.NotNull;
 import pandastic.studio.models.api.model.component.decoration.ModelDecorator;
 import pandastic.studio.models.internal.model.ModelImpl;
 import pandastic.studio.models.internal.model.component.ModelComponentImpl;
+import pandastic.studio.models.internal.spi.ModelHandle;
+
+import java.util.Objects;
 
 /**
  * The visual state of a component-API model, one setter per renderer operation.
  *
- * <p>Ten delegations and no decision. Every one of them is guarded by
+ * <p>Sixteen delegations and no decision. Every one of them is guarded by
  * {@link ModelImpl#getEntityTracker()} returning a value, so a call on an unbound model is a no-op rather
  * than an NPE — which is the whole of this class's own behaviour.
+ *
+ * <p>Six of the sixteen arrived in 2.1.0: {@link #clearTint()}, {@link #setVisible(boolean)} and the four
+ * per-bone operations. They close the gap between what {@code Model} publishes and what the component
+ * path could say — before them {@code EntityModel} had nothing to route those six to and left them at
+ * {@code Model}'s no-op, so a consumer taking an outline off one bone of a component-API model was
+ * answered with silence.
  *
  * <p>What each setter <em>means</em> to a renderer is
  * {@link pandastic.studio.models.internal.spi.ModelHandle}'s contract, and the implementation is in the
@@ -84,5 +93,45 @@ public class ModelDecoratorImpl<BaseEntityType extends Entity> extends ModelComp
     public void setRotation(float x, float y) {
         this.model.getEntityTracker()
                 .ifPresent(handle -> handle.setRotation(x, y));
+    }
+
+    @Override
+    public void clearTint() {
+        this.model.getEntityTracker()
+                .ifPresent(ModelHandle::clearTint);
+    }
+
+    @Override
+    public void setVisible(boolean visible) {
+        this.model.getEntityTracker()
+                .ifPresent(handle -> handle.setVisible(visible));
+    }
+
+    @Override
+    public void setBoneVisible(@NotNull String boneName, boolean visible) {
+        Objects.requireNonNull(boneName, "boneName");
+        this.model.getEntityTracker()
+                .ifPresent(handle -> handle.setBoneVisible(boneName, visible));
+    }
+
+    @Override
+    public void setBoneTint(@NotNull String boneName, int rgb) {
+        Objects.requireNonNull(boneName, "boneName");
+        this.model.getEntityTracker()
+                .ifPresent(handle -> handle.setBoneTint(boneName, rgb));
+    }
+
+    @Override
+    public void clearBoneTint(@NotNull String boneName) {
+        Objects.requireNonNull(boneName, "boneName");
+        this.model.getEntityTracker()
+                .ifPresent(handle -> handle.clearBoneTint(boneName));
+    }
+
+    @Override
+    public void setBoneGlowing(@NotNull String boneName, boolean glowing) {
+        Objects.requireNonNull(boneName, "boneName");
+        this.model.getEntityTracker()
+                .ifPresent(handle -> handle.setBoneGlowing(boneName, glowing));
     }
 }

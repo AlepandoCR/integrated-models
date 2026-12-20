@@ -1,0 +1,30 @@
+# The smallest useful pose animation there is: one bone, one channel, three keyframes.
+#
+# `ears` is a GROUPING node in rigs/krampus.yml — it has no physics of its own and both real ears
+# (`left_ear`, `right_ear`) hang off it as pendulums. So rotating it moves nothing directly and
+# swings two springs, which is the whole feature in one line: the authored motion is the input to the
+# rig's own reaction to the world rather than a replacement for it.
+#
+# It is also the one bone in that neighbourhood the gait does not drive, so this file carries no
+# diagnostics at all and is the clean case to compare a boss attack against.
+
+name: ear_twitch
+rig: krampus
+
+# NOTE the gap between the last keyframe (t=26) and the duration. Everything past the last keyframe
+# HOLDS that keyframe's value, so a 90-tick loop whose motion ends at 26 stands still for the other
+# 64 — which is what an idle twitch is, and which needs no redundant keyframe to say.
+duration: 90
+loop: true
+
+tracks:
+  ears:
+    # `add`, which is the default and is stated anyway: this is an overlay on whatever else is
+    # writing the head, and declaring it means a reader does not have to know the default.
+    blend: add
+    rotate:
+      # Degrees. Every axis a keyframe does not name is ZERO, so a channel that only moves pitch
+      # never mentions yaw or roll. The easing is read off the keyframe a segment ENDS at.
+      - { t: 0,  pitch: 0 }
+      - { t: 14, pitch: -9, ease: ease-out }
+      - { t: 26, pitch: 0,  ease: ease-in-out }

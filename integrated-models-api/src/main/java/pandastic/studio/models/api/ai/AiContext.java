@@ -32,6 +32,11 @@ import org.jetbrains.annotations.NotNull;
  * {@link #publish(AiIntent)}es; something else applies it. That split is what keeps the creature's
  * movement out of the hands of a body that might be running concurrently with the simulation posing
  * its model — see {@link AiIntent} for the argument in full.
+ *
+ * <p>The something else is {@link AiController#driveIntent()} and it is the engine's. Do not write a second
+ * one: two writers of one rotation with no rule for which wins cannot be detected from here, and against a
+ * creature that has to be <em>held still</em> — a boss, above all — a driver of a consumer's own keeps
+ * turning it through every hold there is. {@link AiController} states why.
  */
 public interface AiContext {
 

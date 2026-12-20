@@ -1,0 +1,66 @@
+animation slam
+rig krampus
+model krampus
+duration 44
+last-keyframe 44
+loop false
+priority 20
+blend-in 3
+blend-out 4
+transitions 6
+tracks 7
+  track right_arm blend=replace channels=1
+    channel rotate continuous keyframes=6
+      key t=0 ease=linear value=0.000000,0.000000,0.000000
+      key t=14 ease=ease-out value=78.000000,0.000000,0.000000
+      key t=18 ease=linear value=86.000000,0.000000,0.000000
+      key t=24 ease=ease-in value=-52.000000,0.000000,0.000000
+      key t=30 ease=ease-out value=-34.000000,0.000000,0.000000
+      key t=44 ease=ease-in-out value=0.000000,0.000000,0.000000
+  track right_forearm blend=replace channels=1
+    channel rotate continuous keyframes=6
+      key t=0 ease=linear value=0.000000,0.000000,0.000000
+      key t=14 ease=ease-out value=34.000000,0.000000,0.000000
+      key t=20 ease=linear value=52.000000,0.000000,0.000000
+      key t=26 ease=ease-in value=-44.000000,0.000000,0.000000
+      key t=32 ease=ease-out value=-20.000000,0.000000,0.000000
+      key t=44 ease=ease-in-out value=0.000000,0.000000,0.000000
+  track right_hand blend=replace channels=3
+    channel rotate continuous keyframes=4
+      key t=0 ease=linear value=0.000000,0.000000,0.000000
+      key t=16 ease=ease-out value=24.000000,0.000000,0.000000
+      key t=26 ease=ease-in value=-30.000000,0.000000,0.000000
+      key t=44 ease=ease-in-out value=0.000000,0.000000,0.000000
+    channel scale continuous keyframes=4
+      key t=0 ease=linear value=1.000000,1.000000,1.000000
+      key t=22 ease=linear value=1.000000,1.000000,1.000000
+      key t=26 ease=ease-out value=1.300000,1.300000,1.300000
+      key t=34 ease=ease-in-out value=1.000000,1.000000,1.000000
+    channel tint stepped keyframes=3
+      key t=0 value=none
+      key t=25 value=#ff5a2b
+      key t=34 value=none
+  track right_fingers blend=add channels=1
+    channel glow stepped keyframes=3
+      key t=0 value=false
+      key t=12 value=true
+      key t=28 value=false
+  track arms blend=add channels=1
+    channel rotate continuous keyframes=4
+      key t=0 ease=linear value=0.000000,0.000000,0.000000
+      key t=16 ease=ease-out value=0.000000,9.000000,0.000000
+      key t=26 ease=ease-in value=0.000000,-6.000000,0.000000
+      key t=44 ease=ease-in-out value=0.000000,0.000000,0.000000
+  track body blend=add channels=1
+    channel rotate continuous keyframes=5
+      key t=0 ease=linear value=0.000000,0.000000,0.000000
+      key t=14 ease=ease-out value=-6.000000,0.000000,0.000000
+      key t=24 ease=ease-in value=11.000000,0.000000,0.000000
+      key t=32 ease=ease-out value=4.000000,0.000000,0.000000
+      key t=44 ease=ease-in-out value=0.000000,0.000000,0.000000
+  track head blend=add channels=1
+    channel rotate continuous keyframes=4
+      key t=0 ease=linear value=0.000000,0.000000,0.000000
+      key t=14 ease=ease-out value=-8.000000,0.000000,0.000000
+      key t=26 ease=ease-in value=14.000000,0.000000,0.000000
+      key t=44 ease=ease-in-out value=0.000000,0.000000,0.000000

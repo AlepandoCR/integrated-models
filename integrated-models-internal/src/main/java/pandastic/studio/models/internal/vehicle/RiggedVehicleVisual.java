@@ -3,6 +3,7 @@ package pandastic.studio.models.internal.vehicle;
 import org.bukkit.entity.Entity;
 import org.jetbrains.annotations.NotNull;
 import pandastic.studio.models.api.binding.RiggedModel;
+import pandastic.studio.models.internal.render.RollableModel;
 import pandastic.studio.models.internal.view.CullableModel;
 
 import java.util.Objects;
@@ -62,29 +63,32 @@ public final class RiggedVehicleVisual implements VehicleVisual {
     /**
      * {@inheritDoc}
      *
-     * <h2>The roll is carried to here and dropped, and that is a backend limit rather than a decision</h2>
-     * {@link pandastic.studio.models.api.model.Model#setRotation(float, float)} is the whole-model
-     * rotation this project's rendering seam exposes, and it takes a pitch and a yaw. It takes two
-     * because the shipped renderer's own whole-model rotation is two: a pitch and a yaw, packed as the
-     * two rotation bytes an entity's orientation travels in. There is no third component to put a roll
-     * in.
+     * <h2>One attitude, two calls, because the renderer can only carry two of its three components</h2>
+     * {@link pandastic.studio.models.api.model.Model#setRotation(float, float)} is the renderer's own
+     * whole-model rotation and it takes a pitch and a yaw, because the shipped renderer's is a pitch and
+     * a yaw: {@code ModelRotation} is a two-component record, packed into the two rotation bytes an
+     * entity's orientation travels in. There is no third field, so a roll handed to it is computed and
+     * dropped — which is what used to happen here, and what made a banking vehicle render upright.
      *
-     * <p>The two places a roll could otherwise go were both considered and both are worse. Writing it as
-     * a rotation on the rig's root bone would express it correctly — a root bone's rotation <em>is</em> a
-     * whole-model roll, and it breaks no rig invariant because it moves no bone off its pivot — but it
-     * would make the vehicle's control step a second writer into the pose the binding layer's sampler
-     * owns, which is the one thing {@link VehicleVisual}'s own note refuses outright. Adding a third
-     * angle to the rendering seam would push a component into the published api that the only shipped
-     * backend must then silently discard, which is a worse lie than discarding it here where the reason
-     * is written down.
+     * <p>The roll goes through the other path instead. This plugin writes each bone's display
+     * <strong>transformation</strong> itself, and a transformation's rotation is a quaternion, which does
+     * carry roll. {@link RollableModel} is that path, and the capability is asked for rather than assumed
+     * because the handle is the published {@link RiggedModel} interface: a model with no rig bound to it
+     * has no transform of ours to fold a roll into, and on such a backend the pitch and the yaw still
+     * apply rather than the whole rotation being refused over the component that cannot.
      *
-     * <p>So a banking vehicle pitches and turns and renders upright on this backend. The angle is still
-     * computed, still blended, still bounded and still tested, and a backend whose whole-model rotation
-     * has three components needs no change above this line.
+     * <p>The two meet on the client as {@code R_yaw · R_pitch · R_roll} — the renderer's rotation is
+     * applied outside the per-bone transformation, so ours lands inside it — which is the intrinsic
+     * yaw-then-pitch-then-roll order an aircraft attitude is defined in: the bank is about the nose after
+     * it has been aimed. See {@code BodyRoll} for the derivation and for the two kinds of bone the roll
+     * does not reach.
      */
     @Override
     public void setBodyRotation(float pitchDegrees, float yawDegrees, float rollDegrees) {
         this.model.setRotation(pitchDegrees, yawDegrees);
+        if (this.model instanceof RollableModel rollable) {
+            rollable.setBodyRoll(rollDegrees);
+        }
     }
 
     /**

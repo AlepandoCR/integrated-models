@@ -1,7 +1,15 @@
 package pandastic.studio.models.internal.sim;
 
+import org.jetbrains.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIf;
+import pandastic.studio.models.api.animation.BlendMode;
+import pandastic.studio.models.api.animation.Easing;
+import pandastic.studio.models.api.animation.Keyframe;
+import pandastic.studio.models.api.animation.PoseAnimation;
+import pandastic.studio.models.api.animation.PoseAnimationBounds;
+import pandastic.studio.models.api.animation.PoseChannel;
+import pandastic.studio.models.api.animation.PoseTrack;
 import pandastic.studio.models.api.physics.PhysicsDriver;
 import pandastic.studio.models.api.pose.Pose;
 import pandastic.studio.models.api.render.PoseSink;
@@ -12,7 +20,10 @@ import pandastic.studio.models.internal.perf.AllocationProbe;
 
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -61,6 +72,9 @@ class SimulationStepAllocationTest {
      * step — or every other step — is over it, which is the regression being guarded.
      */
     private static final double LESS_THAN_ONE_OBJECT = 16D;
+
+    /** The shipped animation ceilings; nothing measured here reads them to decide how a bone moves. */
+    private static final PoseAnimationBounds ANIMATION_BOUNDS = new PoseAnimationBounds(64, 128, 8, 8);
 
     static boolean allocationCountingAvailable() {
         return AllocationProbe.isSupported();
@@ -126,6 +140,76 @@ class SimulationStepAllocationTest {
                 "every emission must borrow one reused pose, not a copy per emission");
     }
 
+    /**
+     * And a model with every bone held costs no more per step than one with none.
+     *
+     * <p>A hold reads one published reference and then walks two parallel arrays, writing the pose and
+     * suspending each bone — no iterator, no boxing, no value rebuilt per step. The regression this
+     * guards is the obvious implementation: a {@code Map<String, float[]>} of holds, resolved by name
+     * every step, which would allocate per held bone on the hottest path in the plugin.
+     */
+    @Test
+    void aSimulationHoldingEveryBoneAllocatesNothingEither() {
+        final BoneHoldHolder holds = new BoneHoldHolder();
+        final double bytes = measure(20, holds, simulation -> {
+            for (int bone = 0; bone <= 20; bone++) {
+                holds.hold(bone, 1F, 2F, 3F);
+            }
+        });
+        assertTrue(bytes < LESS_THAN_ONE_OBJECT,
+                "stepping a rig with twenty-one held bones allocated " + bytes
+                        + " B; applying a hold is on the same contractually allocation-free path");
+    }
+
+    /**
+     * And a model with animations playing costs no more per step than one with none.
+     *
+     * <p>Three things in the animation stage are shaped by this figure and would otherwise be written the
+     * obvious way: a track's bone index is resolved against the rig <strong>once, when the animation
+     * starts</strong>, rather than per step through {@code Rig.indexOf}, which normalises a string; the
+     * accumulators are flat arrays cleared by a generation stamp rather than by a fill; and every walk over
+     * a list is indexed, because an iterator is an object. The regression this guards is the natural
+     * implementation — a {@code Map<String, float[]>} of contributions assembled per step — which would
+     * allocate per animated bone on the hottest path in the plugin.
+     *
+     * <p>Driven with three live animations rather than one, both blend modes, and a stepped channel into
+     * {@link BoneStateSink#DISCARDING} so the transition resolution runs too. The sink is the discarding one
+     * rather than {@code null} on purpose: {@code null} skips that pass entirely, which would measure the
+     * wrong thing.
+     */
+    @Test
+    void aSimulationPlayingAnimationsAllocatesNothingEither() {
+        final AnimationHolder animations = new AnimationHolder(() -> 8);
+        final double bytes = measure(20, new BoneHoldHolder(), animations, simulation -> {
+            animations.play(loopingRotation("lean", "body", BlendMode.ADD, 7F));
+            animations.play(loopingRotation("strike", "bone5", BlendMode.REPLACE, 40F));
+            animations.play(loopingGlow("lamp", "bone9"));
+        });
+        assertTrue(bytes < LESS_THAN_ONE_OBJECT,
+                "stepping a rig with three animations playing allocated " + bytes
+                        + " B; the stage is on the same contractually allocation-free path as the solver");
+    }
+
+    /** A loop that never retires, so every measured step runs the whole stage. */
+    private static PoseAnimation loopingRotation(String name, String bone, BlendMode blend, float degrees) {
+        return PoseAnimation.builder(name, "measured", ANIMATION_BOUNDS)
+                .loop(true)
+                .track(new PoseTrack(bone, blend, Map.of(PoseChannel.ROTATE, List.of(
+                        new Keyframe.Vector(0, Easing.LINEAR, 0F, 0F, 0F),
+                        new Keyframe.Vector(20, Easing.EASE_IN_OUT, degrees, 0F, 0F)))))
+                .build();
+    }
+
+    /** The same for a stepped channel, which is the pass a rotation-only fixture would never reach. */
+    private static PoseAnimation loopingGlow(String name, String bone) {
+        return PoseAnimation.builder(name, "measured", ANIMATION_BOUNDS)
+                .loop(true)
+                .track(new PoseTrack(bone, BlendMode.ADD, Map.of(PoseChannel.GLOW, List.of(
+                        new Keyframe.Flag(0, true),
+                        new Keyframe.Flag(20, false)))))
+                .build();
+    }
+
     private static void assertFlat(int bones) {
         final double bytes = measure(bones);
         assertTrue(bytes < LESS_THAN_ONE_OBJECT,
@@ -135,9 +219,31 @@ class SimulationStepAllocationTest {
 
     /** Bytes one step allocates for a rig with {@code bones} simulated bones hanging off a root. */
     private static double measure(int bones) {
+        return measure(bones, new BoneHoldHolder(), simulation -> {
+        });
+    }
+
+    /** {@link #measure(int)}, with a hold holder and whatever a test wants published into it first. */
+    private static double measure(
+            int bones,
+            BoneHoldHolder holds,
+            Consumer<ModelSimulation> prepare
+    ) {
+        return measure(bones, holds, null, prepare);
+    }
+
+    /** {@link #measure(int, BoneHoldHolder, Consumer)}, with an animation holder as well. */
+    private static double measure(
+            int bones,
+            BoneHoldHolder holds,
+            @Nullable AnimationHolder animations,
+            Consumer<ModelSimulation> prepare
+    ) {
         final Rig rig = chain(bones);
         final ModelSimulation simulation = new ModelSimulation(
-                rig, SimFixtures.source(SimFixtures.realSolver()), new CountingSink());
+                rig, SimFixtures.source(SimFixtures.realSolver()), new CountingSink(),
+                new DriverHolder(), null, holds, animations, BoneStateSink.DISCARDING);
+        prepare.accept(simulation);
         // A moving owner, so nothing settles and the whole path — the wind term, every substep, the
         // at-rest test and the emission — runs on every measured step. A resting model would measure the
         // early return instead.

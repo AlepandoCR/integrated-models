@@ -66,7 +66,7 @@ public record StatusSettings(
             false,
             new Box("", "", "", 0),
             new Health("", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
-                    "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""),
+                    "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""),
             new Statistics("", "", "", "", "", "", "", "", "", "", "", "", "",
                     "", "", "", "", "", "", "", "", "", ""));
 
@@ -156,7 +156,6 @@ public record StatusSettings(
      * @param gapLine              one known gap, repeated. Placeholder: {@code gap}
      * @param gapEmissionMetrics   the sentence for the transform counter the engine cannot read
      * @param gapRigDiagnostics    the sentence for rig diagnostics not being retained
-     * @param gapViewCulling       the sentence for the per-viewer culler having no loop
      */
     public record Health(
             @NotNull String title,
@@ -189,8 +188,7 @@ public record StatusSettings(
             @NotNull String summary,
             @NotNull String gapLine,
             @NotNull String gapEmissionMetrics,
-            @NotNull String gapRigDiagnostics,
-            @NotNull String gapViewCulling
+            @NotNull String gapRigDiagnostics
     ) {
 
         public Health {
@@ -225,7 +223,6 @@ public record StatusSettings(
             requirePresent(gapLine, "gapLine");
             requirePresent(gapEmissionMetrics, "gapEmissionMetrics");
             requirePresent(gapRigDiagnostics, "gapRigDiagnostics");
-            requirePresent(gapViewCulling, "gapViewCulling");
         }
 
         /**
@@ -259,6 +256,11 @@ public record StatusSettings(
         /**
          * The sentence for one gap this plugin cannot measure.
          *
+         * <p>Exhaustive over {@link StatusSnapshot.KnownGap} and deliberately without a {@code default}
+         * branch: a constant added there has to be given a sentence here, and the compiler is what says
+         * so. The converse — a sentence whose constant was deleted — is what retires a gap, and leaves
+         * this method one case shorter rather than silently unreachable.
+         *
          * @param gap which gap
          * @return the configured sentence, blank to omit it
          */
@@ -266,7 +268,6 @@ public record StatusSettings(
             return switch (gap) {
                 case EMISSION_METRICS -> this.gapEmissionMetrics;
                 case RIG_DIAGNOSTICS -> this.gapRigDiagnostics;
-                case VIEW_CULLING -> this.gapViewCulling;
             };
         }
     }

@@ -107,11 +107,27 @@ public record StatusSnapshot(
      * A figure this plugin cannot produce, named so that a report can say so.
      *
      * <h2>Why these are enumerated in code and worded in configuration</h2>
-     * Whether the per-viewer culler has a loop is a fact about the build, not a preference, so the
-     * <em>list</em> belongs here; what the operator reads about it is prose, so the <em>sentence</em>
-     * belongs in {@code command.yml}. The alternative — a configurable list of known gaps — would let an
-     * operator delete the only line that says a figure is missing, which is the one edit that makes the
-     * report dishonest.
+     * Whether a counter exists is a fact about the build, not a preference, so the <em>list</em> belongs
+     * here; what the operator reads about it is prose, so the <em>sentence</em> belongs in
+     * {@code command.yml}. The alternative — a configurable list of known gaps — would let an operator
+     * delete the only line that says a figure is missing, which is the one edit that makes the report
+     * dishonest.
+     *
+     * <h2>A constant here outliving what it described is the worst bug this command can have</h2>
+     * There used to be a third constant, {@code VIEW_CULLING}, saying the per-viewer culler had no loop
+     * and no viewer sampler and that {@code view.yml} was therefore inert. {@code ModelRuntime} built
+     * both, {@code start()} started both, and the enable log said how often it was culling and out to
+     * what range — so the one command whose entire purpose is honesty was printing, under a heading
+     * promising the things it cannot measure, a sentence contradicted by a line in the same console. And
+     * it was <strong>inverted</strong>: it told an operator their culling keys did nothing in exactly the
+     * state where they did.
+     *
+     * <p>So the rule for this enum, and it is not a style note: <strong>a constant may only be added
+     * with the code path that makes it true, and has to be deleted by whatever makes it false.</strong> A
+     * gap is a claim about this build, which means it decays silently as the build changes — unlike every
+     * other figure in {@link StatusSnapshot}, each of which is read from a live object and cannot be
+     * stale. {@code StatusSnapshotTest} pins each surviving constant to the structural reason it exists
+     * for exactly that reason; a gap nothing can assert does not belong here.
      */
     public enum KnownGap {
 
@@ -135,18 +151,7 @@ public record StatusSnapshot(
          * was refused" is unanswerable after the fact — the console at load or reload time is where that
          * is written, and the report points at it rather than inventing a count.
          */
-        RIG_DIAGNOSTICS,
-
-        /**
-         * The per-viewer culler is built, tested and unreachable.
-         *
-         * <p>It is a stateless pass function with no loop and no viewer sampler, so every key in
-         * {@code view.yml} is inert and a decoration is seen by exactly the players a consumer called
-         * {@code show} for. A health report that listed it among the working parts would be the worst
-         * possible lie to ship, since it would read as "culling is on" to the one person deciding whether
-         * their view distance settings are doing anything.
-         */
-        VIEW_CULLING
+        RIG_DIAGNOSTICS
     }
 
     /**

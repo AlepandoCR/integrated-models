@@ -54,9 +54,22 @@ dependencies {
 // loudly when absent — the suite asserts the property rather than skipping, because a rig suite that
 // silently skips is exactly the hole it was written to close.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// The shipped pose animations, handed to the test JVM the same way.
+//
+// animations/ lives at the repository ROOT for rigs/'s reason: it is a server's data folder content, read
+// from disk at enable, not a payload the jar carries. ShippedAnimationsTest loads every file through the
+// real loader and demands the diagnostics the specification says each one produces — and
+// PoseAnimationToolAgreementTest compares the loader's reading of them, keyframe for keyframe, against the
+// committed output of tools/pose-animation, which is this format's executable specification.
+// ---------------------------------------------------------------------------
 tasks.named<Test>("test") {
     systemProperty(
         "integratedModels.rigsDir",
         rootProject.layout.projectDirectory.dir("rigs").asFile.absolutePath
+    )
+    systemProperty(
+        "integratedModels.animationsDir",
+        rootProject.layout.projectDirectory.dir("animations").asFile.absolutePath
     )
 }
